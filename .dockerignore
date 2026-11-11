@@ -1,0 +1,19 @@
+# Git & CI
+.git
+.github
+
+# Node / Frontend
+node_modules
+client/node_modules
+client/dist
+
+# Go / Zig build caches and binaries
+server/zig/.zig-cache
+server/zig/zig-out
+server/go/x11-bridge
+x11-bridge
+
+# Logs & temp files
+*.log
+*.tmp
+.DS_Store

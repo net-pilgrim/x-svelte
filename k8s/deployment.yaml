@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: x-svelte
+  labels:
+    app: x-svelte
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: x-svelte
+  template:
+    metadata:
+      labels:
+        app: x-svelte
+    spec:
+      restartPolicy: Always
+      imagePullSecrets:
+        - name: ghcr-secret
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: x-svelte
+          image: ghcr.io/net-pilgrim/x-svelte:latest
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - containerPort: 6080
+              name: http-ws
+            - containerPort: 6010
+              name: x11
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: x-svelte
+  labels:
+    app: x-svelte
+spec:
+  type: ClusterIP
+  selector:
+    app: x-svelte
+  ports:
+    - name: http-ws
+      port: 6080
+      targetPort: 6080
+    - name: x11
+      port: 6010
+      targetPort: 6010

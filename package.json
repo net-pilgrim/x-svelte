@@ -1,0 +1,14 @@
+{
+  "name": "x-svelte",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "test": "npx tsx test/protocol.test.ts && node test/playwright_e2e.test.mjs",
+    "test:unit": "npx tsx test/protocol.test.ts",
+    "test:playwright": "node test/playwright_e2e.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
+  }
+}

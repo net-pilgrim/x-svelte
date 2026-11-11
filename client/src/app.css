@@ -1,0 +1,22 @@
+:root {
+  --wm-titlebar-height: 34px;
+  --wm-dock-width: 58px;
+  --wm-icon-size: 48px;
+  --wm-icon-gap: 5px;
+  --wm-icon-radius: 8px;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: #11111b;
+  color: #cdd6f4;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
