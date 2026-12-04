@@ -25,6 +25,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV DISPLAY=:10
 ENV WINEPREFIX=/root/.wine
 ENV WINEDEBUG=-all
+ENV X_SVELTE_BIND=0.0.0.0
 
 RUN dpkg --add-architecture i386 && \
     apt-get update && apt-get install -y --no-install-recommends \

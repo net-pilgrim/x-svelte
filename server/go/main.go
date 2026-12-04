@@ -266,12 +266,8 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 
 		args, ok := allowed[app]
 		if !ok {
-			// Also allow custom command if it doesn't contain shell injection
-			if strings.ContainsAny(app, ";|&$`\n") {
-				http.Error(w, "invalid command characters", http.StatusBadRequest)
-				return
-			}
-			args = strings.Fields(app)
+			http.Error(w, "app not in allowlist", http.StatusForbidden)
+			return
 		}
 
 		if args[0] == "oneko" {
@@ -344,6 +340,11 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 }
 
 func main() {
+	defaultBind := os.Getenv("X_SVELTE_BIND")
+	if defaultBind == "" {
+		defaultBind = "127.0.0.1"
+	}
+	bindAddr := flag.String("bind", defaultBind, "Bind address for X11 TCP and HTTP/WebSocket servers")
 	wsPort := flag.Int("ws-port", 6080, "HTTP/WebSocket port")
 	displayNum := flag.Int("display", 10, "X11 display number (port 6000 + display)")
 	staticDir := flag.String("static", "../../client/dist", "Path to client static files")
@@ -382,7 +383,7 @@ func main() {
 	x11Port := 6000 + *displayNum
 
 	// 1. Start TCP listener for X11 clients
-	tcpAddr := fmt.Sprintf("0.0.0.0:%d", x11Port)
+	tcpAddr := fmt.Sprintf("%s:%d", *bindAddr, x11Port)
 	tcpListener, err := net.Listen("tcp", tcpAddr)
 	if err != nil {
 		log.Fatalf("Failed to listen on TCP %s: %v", tcpAddr, err)
@@ -485,8 +486,8 @@ func main() {
 		})
 	}
 
-	httpAddr := fmt.Sprintf("0.0.0.0:%d", *wsPort)
-	log.Printf("[HTTP] Web/WS server running at http://localhost:%d", *wsPort)
+	httpAddr := fmt.Sprintf("%s:%d", *bindAddr, *wsPort)
+	log.Printf("[HTTP] Web/WS server running at http://%s:%d", *bindAddr, *wsPort)
 	if err := http.ListenAndServe(httpAddr, mux); err != nil {
 		log.Fatalf("HTTP server error: %v", err)
 	}

@@ -1,6 +1,7 @@
-import { OPCODES, RANDR_OPCODES, XINPUT_OPCODES, XINPUT_DEVICE_USE, XKB_OPCODES } from '../protocol';
+import { OPCODES, RANDR_OPCODES, XINPUT_OPCODES, XINPUT_DEVICE_USE, XKB_OPCODES, RENDER_OPCODES } from '../protocol';
 import { BinaryWriter } from '../buffer';
 import { createHandler } from './types';
+import { KEYCODE_MAP } from '../keysyms';
 
 export const handleQueryBestSize = createHandler(
   OPCODES.QueryBestSize,
@@ -27,18 +28,19 @@ export const handleListExtensions = createHandler(
   OPCODES.ListExtensions,
   'ListExtensions',
   (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    // Report extensions "SHAPE" (5 bytes), "RANDR" (5 bytes), "XInputExtension" (15 bytes), "XKEYBOARD" (9 bytes), "GLX" (3 bytes)
+    // Report extensions "SHAPE" (5 bytes), "RANDR" (5 bytes), "XInputExtension" (15 bytes), "XKEYBOARD" (9 bytes), "GLX" (3 bytes), "RENDER" (6 bytes)
     // String 1: 1 byte len + 5 bytes "SHAPE" = 6 bytes
     // String 2: 1 byte len + 5 bytes "RANDR" = 6 bytes
     // String 3: 1 byte len + 15 bytes "XInputExtension" = 16 bytes
     // String 4: 1 byte len + 9 bytes "XKEYBOARD" = 10 bytes
     // String 5: 1 byte len + 3 bytes "GLX" = 4 bytes
-    // Total string bytes = 42 bytes + 2 pad bytes = 44 bytes = 11 words
-    const w = new BinaryWriter(32 + 44, isLE);
+    // String 6: 1 byte len + 6 bytes "RENDER" = 7 bytes
+    // Total string bytes = 49 bytes + 3 pad bytes = 52 bytes = 13 words
+    const w = new BinaryWriter(32 + 52, isLE);
     w.writeCard8(1);
-    w.writeCard8(5); // nExtensions = 5
+    w.writeCard8(6); // nExtensions = 6
     w.writeCard16(seq);
-    w.writeCard32(11); // extra words = 11 (44 bytes)
+    w.writeCard32(13); // extra words = 13 (52 bytes)
     for (let i = 0; i < 24; i++) w.writeCard8(0);
     w.writeCard8(5);
     w.writeString('SHAPE');
@@ -50,7 +52,10 @@ export const handleListExtensions = createHandler(
     w.writeString('XKEYBOARD');
     w.writeCard8(3);
     w.writeString('GLX');
-    w.writeCard8(0); // 2 bytes padding to 4-byte boundary
+    w.writeCard8(6);
+    w.writeString('RENDER');
+    w.writeCard8(0); // 3 bytes padding to 4-byte boundary
+    w.writeCard8(0);
     w.writeCard8(0);
     server.sendToClient(client.id, w.toUint8Array());
   }
@@ -128,19 +133,19 @@ export const handleQueryExtension = createHandler(
       return;
     }
 
-    if (name === 'GLX') {
+    if (name === 'RENDER') {
       const w = new BinaryWriter(32, isLE);
       w.writeCard8(1); // Reply
       w.writeCard8(0);
       w.writeCard16(seq);
       w.writeCard32(0); // Extra length = 0
       w.writeCard8(1); // present = 1
-      w.writeCard8(OPCODES.GLX); // major opcode = 143
-      w.writeCard8(64); // first event = 64
-      w.writeCard8(0); // first error = 0
+      w.writeCard8(OPCODES.Render); // major opcode = 139
+      w.writeCard8(0); // first event = 0
+      w.writeCard8(142); // first error = 142
       for (let i = 0; i < 20; i++) w.writeCard8(0);
       server.sendToClient(client.id, w.toUint8Array());
-      server.addLog(`QueryExtension "GLX" -> present (major=143, firstEvent=64)`, 'x11');
+      server.addLog(`QueryExtension "RENDER" -> present (major=139, firstError=142)`, 'x11');
       return;
     }
 
@@ -916,21 +921,33 @@ export const handleXKB = createHandler(
 
       case XKB_OPCODES.GetMap: {
         const devId = reader.remaining() >= 2 ? reader.readCard16() : 3;
-        const w = new BinaryWriter(40, isLE);
+        const full = reader.remaining() >= 2 ? reader.readCard16() : 0;
+        const partial = reader.remaining() >= 2 ? reader.readCard16() : 0;
+        const reqMask = full | partial;
+        const wantTypes = reqMask === 0 || (reqMask & 0x01) !== 0;
+        const wantSyms = reqMask === 0 || (reqMask & 0x02) !== 0;
+        const present = (wantTypes ? 0x01 : 0) | (wantSyms ? 0x02 : 0);
+
+        const typesBytes = wantTypes ? 64 : 0;
+        const symsBytes = wantSyms ? 248 * 16 : 0;
+        const totalBytes = 40 + typesBytes + symsBytes;
+        const length = (totalBytes - 32) / 4;
+
+        const w = new BinaryWriter(totalBytes, isLE);
         w.writeCard8(1); // Reply
         w.writeCard8((devId & 0xff) || 3); // deviceID
         w.writeCard16(seq);
-        w.writeCard32(2); // extra words = 2 ((40 - 32) / 4)
+        w.writeCard32(length);
         w.writeCard16(0); // pad1
         w.writeCard8(8); // minKeyCode = 8
         w.writeCard8(255); // maxKeyCode = 255
-        w.writeCard16(0); // present = 0 (no map components returned -> client uses core keymap)
+        w.writeCard16(present);
         w.writeCard8(0); // firstType
-        w.writeCard8(0); // nTypes
-        w.writeCard8(0); // totalTypes
-        w.writeCard8(0); // firstKeySym
-        w.writeCard16(0); // totalSyms
-        w.writeCard8(0); // nKeySyms
+        w.writeCard8(wantTypes ? 4 : 0); // nTypes
+        w.writeCard8(4); // totalTypes
+        w.writeCard8(wantSyms ? 8 : 0); // firstKeySym
+        w.writeCard16(wantSyms ? 496 : 0); // totalSyms
+        w.writeCard8(wantSyms ? 248 : 0); // nKeySyms
         w.writeCard8(0); // firstKeyAct
         w.writeCard16(0); // totalActs
         w.writeCard8(0); // nKeyActs
@@ -948,6 +965,40 @@ export const handleXKB = createHandler(
         w.writeCard8(0); // totalVModMapKeys
         w.writeCard8(0); // pad2
         w.writeCard16(0); // virtualMods
+
+        if (wantTypes) {
+          // Type 0 (ONE_LEVEL)
+          w.writeCard8(0); w.writeCard8(0); w.writeCard16(0); w.writeCard8(1); w.writeCard8(0); w.writeCard16(0); // 8 bytes
+          // Type 1 (TWO_LEVEL)
+          w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard8(2); w.writeCard8(1); w.writeCard16(0); // 8 bytes
+          w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard16(0); // entry (8 bytes)
+          // Type 2 (ALPHABETIC)
+          w.writeCard8(3); w.writeCard8(3); w.writeCard16(0); w.writeCard8(2); w.writeCard8(2); w.writeCard16(0); // 8 bytes
+          w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard16(0); // entry1 (8 bytes)
+          w.writeCard8(1); w.writeCard8(2); w.writeCard8(1); w.writeCard8(2); w.writeCard16(0); w.writeCard16(0); // entry2 (8 bytes)
+          // Type 3 (KEYPAD)
+          w.writeCard8(0x11); w.writeCard8(0x11); w.writeCard16(0); w.writeCard8(2); w.writeCard8(1); w.writeCard16(0); // 8 bytes
+          w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard16(0); // entry (8 bytes)
+        }
+
+        if (wantSyms) {
+          for (let k = 8; k <= 255; k++) {
+            const def = KEYCODE_MAP.get(k);
+            const sym0 = def ? def.keysym : 0;
+            const sym1 = def ? (def.shiftedKeysym || def.keysym) : 0;
+            const isAlpha = sym0 >= 0x61 && sym0 <= 0x7a;
+            const typeIdx = isAlpha ? 2 : 1;
+            // xkbSymMapWireDesc (8 bytes)
+            w.writeCard8(typeIdx); w.writeCard8(0); w.writeCard8(0); w.writeCard8(0);
+            w.writeCard8(1); // groupInfo
+            w.writeCard8(2); // width
+            w.writeCard16(2); // nSyms
+            // 2 keysyms (8 bytes)
+            w.writeCard32(sym0);
+            w.writeCard32(sym1);
+          }
+        }
+
         server.sendToClient(client.id, w.toUint8Array());
         return;
       }

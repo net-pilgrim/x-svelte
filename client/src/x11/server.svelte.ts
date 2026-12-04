@@ -56,7 +56,12 @@ import {
 
 export class X11Server implements IX11ServerContext {
   private opcodeRegistry: OpcodeRegistry = createDefaultOpcodeRegistry();
-  // Svelte 5 reactive state
+  public bandwidth = $state({ rxBps: 0, txBps: 0, rxTotal: 0, txTotal: 0 });
+  private _rxWindow = 0;
+  private _txWindow = 0;
+  private _rxTotal = 0;
+  private _txTotal = 0;
+  private _bwTimer: ReturnType<typeof setInterval> | null = null;
   public windows = $state(new Map<XID, X11Window>());
   public activeWindowId = $state<XID | null>(null);
   public connected = $state<boolean>(false);
@@ -466,6 +471,19 @@ export class X11Server implements IX11ServerContext {
     this.ws = new WebSocket(url);
     this.ws.binaryType = 'arraybuffer';
 
+    if (typeof window !== 'undefined' && !this._bwTimer) {
+      this._bwTimer = setInterval(() => {
+        this.bandwidth = {
+          rxBps: this._rxWindow,
+          txBps: this._txWindow,
+          rxTotal: this._rxTotal,
+          txTotal: this._txTotal,
+        };
+        this._rxWindow = 0;
+        this._txWindow = 0;
+      }, 1000);
+    }
+
     this.ws.onopen = () => {
       this.connected = true;
       this.addLog('Connected to X11 WebSocket bridge!', 'info');
@@ -496,6 +514,8 @@ export class X11Server implements IX11ServerContext {
         return;
       }
       if (data.length < 5) return;
+      this._rxWindow += data.length;
+      this._rxTotal += data.length;
 
       const msgType = data[0];
       const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -523,6 +543,8 @@ export class X11Server implements IX11ServerContext {
     view.setUint32(1, clientId, false);
     packet.set(data, 5);
     this.ws.send(packet);
+    this._txWindow += packet.length;
+    this._txTotal += packet.length;
   }
 
   public sendEventToMask(win: X11Window, mask: number, buildPacket: (seq: number) => Uint8Array) {
@@ -693,6 +715,12 @@ export class X11Server implements IX11ServerContext {
         if (client.buffer.length < 8) break;
         const extLength = view.getUint32(4, isLE);
         const reqBytes = extLength * 4;
+        const MAX_X11_REQUEST_BYTES = 16 * 1024 * 1024;
+        if (extLength < 2 || reqBytes > MAX_X11_REQUEST_BYTES) {
+          this.addLog(`[X11] Invalid BIG-REQUESTS length: ${extLength}`, 'error');
+          client.buffer = new Uint8Array(0);
+          break;
+        }
         if (client.buffer.length < reqBytes) break;
         const requestData = client.buffer.subarray(0, reqBytes);
         client.buffer = client.buffer.subarray(reqBytes);

@@ -125,6 +125,38 @@ export const OPCODES = {
   XInput: 131,
   XKB: 137,
   GLX: 143,
+  Render: 139,
+};
+
+export const RENDER_OPCODES = {
+  QueryVersion: 0,
+  QueryPictFormats: 1,
+  QueryPictIndexValues: 2,
+  CreatePicture: 4,
+  ChangePicture: 5,
+  SetPictureClipRectangles: 6,
+  FreePicture: 7,
+  Composite: 8,
+  Trapezoids: 10,
+  Triangles: 11,
+  CreateGlyphSet: 17,
+  ReferenceGlyphSet: 18,
+  FreeGlyphSet: 19,
+  AddGlyphs: 20,
+  FreeGlyphs: 22,
+  CompositeGlyphs8: 23,
+  CompositeGlyphs16: 24,
+  CompositeGlyphs32: 25,
+  FillRectangles: 26,
+  CreateCursor: 27,
+  SetPictureTransform: 28,
+  QueryFilters: 29,
+  SetPictureFilter: 30,
+  CreateAnimCursor: 31,
+  CreateSolidFill: 33,
+  CreateLinearGradient: 34,
+  CreateRadialGradient: 35,
+  CreateConicalGradient: 36,
 };
 
 export enum OpcodeCategory {
@@ -280,6 +312,7 @@ export const OPCODE_CATEGORY_MAP: Record<number, OpcodeCategory> = {
   [OPCODES.XInput]: OpcodeCategory.Extension,
   [OPCODES.XKB]: OpcodeCategory.Extension,
   [OPCODES.GLX]: OpcodeCategory.Extension,
+  [OPCODES.Render]: OpcodeCategory.Extension,
 };
 
 export function getOpcodeCategory(opcode: number): OpcodeCategory {

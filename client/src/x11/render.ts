@@ -370,16 +370,34 @@ export function renderPutImage(
       let dstIdx = 0;
       const totalPixels = width * height;
       for (let i = 0; i < totalPixels && srcIdx + 3 <= data.length; i++) {
-        const b = data[srcIdx];
-        const g = data[srcIdx + 1];
-        const r = data[srcIdx + 2];
-        const a = depth === 32 ? data[srcIdx + 3] : 255;
+        let b = data[srcIdx];
+        let g = data[srcIdx + 1];
+        let r = data[srcIdx + 2];
+        let a = depth === 32 ? data[srcIdx + 3] : 255;
+        if (depth === 32 && a > 0 && a < 255) {
+          r = Math.min(255, Math.round((r * 255) / a));
+          g = Math.min(255, Math.round((g * 255) / a));
+          b = Math.min(255, Math.round((b * 255) / a));
+        }
         dst[dstIdx] = r;
         dst[dstIdx + 1] = g;
         dst[dstIdx + 2] = b;
         dst[dstIdx + 3] = a === 0 && depth === 24 ? 255 : a;
         srcIdx += 4;
         dstIdx += 4;
+      }
+    } else if (depth === 8) {
+      const stride = (width + 3) & ~3;
+      for (let y = 0; y < height; y++) {
+        const lineOffset = y * stride;
+        for (let x = 0; x < width; x++) {
+          const v = lineOffset + x < data.length ? data[lineOffset + x] : 0;
+          const dstIdx = (y * width + x) * 4;
+          dst[dstIdx] = 255;
+          dst[dstIdx + 1] = 255;
+          dst[dstIdx + 2] = 255;
+          dst[dstIdx + 3] = v;
+        }
       }
     } else if (depth === 1) {
       const scanlinePadBytes = Math.ceil(width / 32) * 4;

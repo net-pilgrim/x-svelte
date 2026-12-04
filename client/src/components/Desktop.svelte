@@ -17,6 +17,17 @@
   let showClipboard = $state(false);
   let clipboardToast = $state<string | null>(null);
 
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    const units = ['KB', 'MB', 'GB'];
+    let i = -1;
+    do {
+      bytes /= 1024;
+      i++;
+    } while (bytes >= 1024 && i < units.length - 1);
+    return `${bytes.toFixed(1)} ${units[i]}`;
+  }
+
   async function pasteFromHost() {
     try {
       if (navigator.clipboard?.readText) {
@@ -586,6 +597,10 @@
     </div>
 
     <div class="taskbar-stats">
+      <span class="taskbar-bw" title="Session total — RX: {formatBytes(serverState.bandwidth.rxTotal)} | TX: {formatBytes(serverState.bandwidth.txTotal)}">
+        <span class="bw-rx">↓ {formatBytes(serverState.bandwidth.rxBps)}/s</span>
+        <span class="bw-tx">↑ {formatBytes(serverState.bandwidth.txBps)}/s</span>
+      </span>
       <span>Clients: {serverState.clients.size}</span>
       <span>Windows: {serverState.windows.size}</span>
       <span class="clock">{new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
@@ -1664,6 +1679,24 @@
     z-index: 10000;
     pointer-events: none;
     animation: toast-fade 0.2s ease-out;
+  }
+
+  .taskbar-bw {
+    display: inline-flex;
+    gap: 6px;
+    font-family: monospace;
+    font-variant-numeric: tabular-nums;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .bw-rx {
+    color: #7ee787;
+  }
+
+  .bw-tx {
+    color: #79c0ff;
   }
 
   @keyframes toast-fade {

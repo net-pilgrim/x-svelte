@@ -114,4 +114,4 @@ USER appuser
 EXPOSE 6080 6010
 
 ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["/app/x11-bridge", "-ws-port", "6080", "-display", "10", "-static", "/app/client/dist"]
+CMD ["/app/x11-bridge", "-bind", "0.0.0.0", "-ws-port", "6080", "-display", "10", "-static", "/app/client/dist"]

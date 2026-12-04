@@ -307,7 +307,9 @@ fn handleHttpConn(hub: *Hub, allocator: std.mem.Allocator, stream: net.Stream) v
             } else if (std.mem.eql(u8, app_name, "wine_file") or std.mem.eql(u8, app_name, "winefile")) {
                 argv.appendSlice(&[_][]const u8{ "wine", "winefile.exe" }) catch {};
             } else {
-                argv.append(app_name) catch {};
+                _ = stream.writeAll("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"app not in allowlist\"}\n") catch {};
+                stream.close();
+                return;
             }
 
             if (argv.items.len > 0) {
@@ -444,15 +446,17 @@ pub fn main() !void {
 
     var hub = Hub.init(allocator, 10);
 
-    const x11_addr = try net.Address.parseIp4("0.0.0.0", 6010);
+    const bind_ip = std.posix.getenv("X_SVELTE_BIND") orelse "127.0.0.1";
+
+    const x11_addr = try net.Address.parseIp4(bind_ip, 6010);
     var x11_server = try x11_addr.listen(.{ .reuse_address = true });
     defer x11_server.deinit();
-    std.debug.print("[Zig Bridge] X11 listening on 0.0.0.0:6010 (DISPLAY=:10)\n", .{});
+    std.debug.print("[Zig Bridge] X11 listening on {s}:6010 (DISPLAY=:10)\n", .{bind_ip});
 
-    const http_addr = try net.Address.parseIp4("0.0.0.0", 6080);
+    const http_addr = try net.Address.parseIp4(bind_ip, 6080);
     var http_server = try http_addr.listen(.{ .reuse_address = true });
     defer http_server.deinit();
-    std.debug.print("[Zig Bridge] HTTP/WS listening on http://0.0.0.0:6080\n", .{});
+    std.debug.print("[Zig Bridge] HTTP/WS listening on http://{s}:6080\n", .{bind_ip});
 
     // Thread for X11 TCP listener
     _ = try std.Thread.spawn(.{}, struct {

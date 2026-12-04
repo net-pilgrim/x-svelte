@@ -20,7 +20,9 @@ import {
   XINPUT_DEVICE_USE,
   XKB_OPCODES,
   GLX_OPCODES,
+  RENDER_OPCODES,
 } from '../client/src/x11/protocol.ts';
+import { handleRender } from '../client/src/x11/handlers/render.ts';
 import { AtomTable } from '../client/src/x11/atoms.ts';
 import { BinaryReader, BinaryWriter } from '../client/src/x11/buffer.ts';
 import { domEventToKeycode, KEYCODE_MAP, KEYSYMS } from '../client/src/x11/keysyms.ts';
@@ -461,7 +463,7 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
     const rep = sentPackets[0];
     assert.strictEqual(rep.length % 4, 0, 'ListExtensions reply must be 4-byte aligned');
     assert.strictEqual(rep[0], 1, 'Reply type must be 1');
-    assert.strictEqual(rep[1], 5, 'Must report 5 extensions (SHAPE, RANDR, XInputExtension, XKEYBOARD, GLX)');
+    assert.strictEqual(rep[1], 6, 'Must report 6 extensions (SHAPE, RANDR, XInputExtension, XKEYBOARD, GLX, RENDER)');
     const r = new BinaryReader(rep, 32, true);
     const len1 = r.readCard8();
     const name1 = r.readString(len1);
@@ -473,11 +475,14 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
     const name4 = r.readString(len4);
     const len5 = r.readCard8();
     const name5 = r.readString(len5);
+    const len6 = r.readCard8();
+    const name6 = r.readString(len6);
     assert.strictEqual(name1, 'SHAPE');
     assert.strictEqual(name2, 'RANDR');
     assert.strictEqual(name3, 'XInputExtension');
     assert.strictEqual(name4, 'XKEYBOARD');
     assert.strictEqual(name5, 'GLX');
+    assert.strictEqual(name6, 'RENDER');
   }
 
   // C. RRQueryVersion (minor 0)
@@ -1204,18 +1209,13 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
   // E. XkbGetMap (Minor 8)
   {
     sentPackets = [];
-    const w = new BinaryWriter(8, true);
-    w.writeCard8(OPCODES.XKB);
-    w.writeCard8(XKB_OPCODES.GetMap);
-    w.writeCard16(2);
-    w.writeCard16(3);
-    w.writeCard16(0);
+    const w = new BinaryWriter(4, true);
 
     xkbHandler.execute(mockServer, {
       client,
       opcode: OPCODES.XKB,
       dataByte: XKB_OPCODES.GetMap,
-      reader: new BinaryReader(w.toUint8Array(), 4, true),
+      reader: new BinaryReader(w.toUint8Array(), 0, true),
       seq: 305,
       payload: w.toUint8Array(),
       isLE: true,
@@ -1223,14 +1223,14 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
 
     assert.strictEqual(sentPackets.length, 1);
     const rep = sentPackets[0];
-    assert.strictEqual(rep.length, 40, 'XkbGetMap reply must be exactly 40 bytes');
+    assert.strictEqual(rep.length, 4072, 'XkbGetMap reply must be exactly 4072 bytes');
     const r = new BinaryReader(rep, 0, true);
     r.skip(4); // type, devId, seq
-    assert.strictEqual(r.readCard32(), 2, 'extra words must be 2');
+    assert.strictEqual(r.readCard32(), 1010, 'extra words must be 1010');
     r.skip(2); // pad1
     assert.strictEqual(r.readCard8(), 8, 'minKeyCode must be 8');
     assert.strictEqual(r.readCard8(), 255, 'maxKeyCode must be 255');
-    assert.strictEqual(r.readCard16(), 0, 'present must be 0 (indicating core keymap fallback)');
+    assert.strictEqual(r.readCard16(), 3, 'present must be 3');
   }
 
   console.log('✔ XKB 1.0 Handshake & State Protocol verified');
@@ -1350,8 +1350,6 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
   {
     sentPackets.length = 0;
     const w = new BinaryWriter(16, true);
-    w.writeCard8(OPCODES.GLX);
-    w.writeCard8(GLX_OPCODES.MakeCurrent);
     w.writeCard16(4);
     w.writeCard32(0x10001); // drawable
     w.writeCard32(0x20001); // context
@@ -1361,7 +1359,7 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
       client,
       opcode: OPCODES.GLX,
       dataByte: GLX_OPCODES.MakeCurrent,
-      reader: new BinaryReader(w.toUint8Array(), 4, true),
+      reader: new BinaryReader(w.toUint8Array(), 0, true),
       seq: 404,
       payload: w.toUint8Array(),
       isLE: true,
@@ -1375,6 +1373,156 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
   }
 
   console.log('✔ GLX 1.4 Wire Protocol & FBConfigs Topology verified');
+}
+
+// === RENDER Protocol Tests ===
+{
+  const sentPackets: Uint8Array[] = [];
+  const mockServer = {
+    rootVisualId: 0x20,
+    sendToClient: (clientId: number, data: Uint8Array) => {
+      sentPackets.push(data);
+    },
+  };
+  const client = { id: 1 };
+
+  // A. QueryVersion (sub-opcode 0)
+  {
+    sentPackets.length = 0;
+    const w = new BinaryWriter(8, true);
+    w.writeCard32(0); // major
+    w.writeCard32(10); // minor
+
+    handleRender.execute(mockServer, {
+      client,
+      opcode: OPCODES.Render,
+      dataByte: RENDER_OPCODES.QueryVersion,
+      reader: new BinaryReader(w.toUint8Array(), 0, true),
+      seq: 501,
+      payload: w.toUint8Array(),
+      isLE: true,
+    });
+
+    assert.strictEqual(sentPackets.length, 1);
+    const rep = sentPackets[0];
+    assert.strictEqual(rep.length, 32, 'QueryVersion reply must be 32 bytes');
+    assert.strictEqual(rep[0], 1);
+    const r = new BinaryReader(rep, 8, true);
+    assert.strictEqual(r.readCard32(), 0, 'major must be 0');
+    assert.strictEqual(r.readCard32(), 10, 'minor must be 10');
+  }
+
+  // B. QueryPictFormats (sub-opcode 1)
+  {
+    sentPackets.length = 0;
+    const w = new BinaryWriter(4, true);
+
+    handleRender.execute(mockServer, {
+      client,
+      opcode: OPCODES.Render,
+      dataByte: RENDER_OPCODES.QueryPictFormats,
+      reader: new BinaryReader(w.toUint8Array(), 0, true),
+      seq: 502,
+      payload: w.toUint8Array(),
+      isLE: true,
+    });
+
+    assert.strictEqual(sentPackets.length, 1);
+    const rep = sentPackets[0];
+    assert.strictEqual(rep.length, 172, 'QueryPictFormats reply must be exactly 172 bytes');
+    const r = new BinaryReader(rep, 0, true);
+    r.skip(4); // type, pad, seq
+    assert.strictEqual(r.readCard32(), 35, 'length must be 35 words');
+    assert.strictEqual(r.readCard32(), 4, 'numFormats must be 4');
+    assert.strictEqual(r.readCard32(), 1, 'numScreens must be 1');
+    assert.strictEqual(r.readCard32(), 1, 'numDepths must be 1');
+    assert.strictEqual(r.readCard32(), 1, 'numVisuals must be 1');
+    r.skip(4 + 112 + 8 + 8 + 4); // skip numSubpixel (4), formats (112), pictscreen (8), pictdepth (8), pictvisual visual (4)
+    assert.strictEqual(r.readCard32(), mockServer.rootVisualId, 'rootVisualId must match mock');
+  }
+
+  // C. QueryFilters (sub-opcode 29)
+  {
+    sentPackets.length = 0;
+    const w = new BinaryWriter(4, true);
+    w.writeCard32(0x100); // drawable
+
+    handleRender.execute(mockServer, {
+      client,
+      opcode: OPCODES.Render,
+      dataByte: RENDER_OPCODES.QueryFilters,
+      reader: new BinaryReader(w.toUint8Array(), 0, true),
+      seq: 503,
+      payload: w.toUint8Array(),
+      isLE: true,
+    });
+
+    assert.strictEqual(sentPackets.length, 1);
+    const rep = sentPackets[0];
+    assert.strictEqual(rep.length, 52, 'QueryFilters reply length must be exact 52 bytes');
+    const r = new BinaryReader(rep, 0, true);
+    r.skip(4); // type, pad, seq
+    assert.strictEqual(r.readCard32(), 5, 'length must be 5 words');
+    assert.strictEqual(r.readCard32(), 0, 'numAliases must be 0');
+    assert.strictEqual(r.readCard32(), 2, 'numFilters must be 2');
+  }
+
+  // D. SetPictureTransform & SetPictureFilter
+  {
+    // Create picture first
+    const wCreate = new BinaryWriter(16, true);
+    wCreate.writeCard32(0x200); // pid
+    wCreate.writeCard32(0x100); // drawable
+    wCreate.writeCard32(4);     // format
+    wCreate.writeCard32(0);     // valueMask
+
+    handleRender.execute(mockServer, {
+      client,
+      opcode: OPCODES.Render,
+      dataByte: RENDER_OPCODES.CreatePicture,
+      reader: new BinaryReader(wCreate.toUint8Array(), 0, true),
+      seq: 504,
+      payload: wCreate.toUint8Array(),
+      isLE: true,
+    });
+
+    // SetPictureTransform (2x scale + translation)
+    const wTrans = new BinaryWriter(40, true);
+    wTrans.writeCard32(0x200); // pid
+    const writeFixed = (v: number) => wTrans.writeInt32(Math.round(v * 65536));
+    writeFixed(2); writeFixed(0); writeFixed(10);
+    writeFixed(0); writeFixed(2); writeFixed(20);
+    writeFixed(0); writeFixed(0); writeFixed(1);
+
+    handleRender.execute(mockServer, {
+      client,
+      opcode: OPCODES.Render,
+      dataByte: RENDER_OPCODES.SetPictureTransform,
+      reader: new BinaryReader(wTrans.toUint8Array(), 0, true),
+      seq: 505,
+      payload: wTrans.toUint8Array(),
+      isLE: true,
+    });
+
+    // SetPictureFilter ("nearest")
+    const wFilter = new BinaryWriter(12, true);
+    wFilter.writeCard32(0x200); // pid
+    wFilter.writeCard16(7);     // nameLen
+    wFilter.writeCard16(0);     // pad
+    wFilter.writeString('nearest');
+
+    handleRender.execute(mockServer, {
+      client,
+      opcode: OPCODES.Render,
+      dataByte: RENDER_OPCODES.SetPictureFilter,
+      reader: new BinaryReader(wFilter.toUint8Array(), 0, true),
+      seq: 506,
+      payload: wFilter.toUint8Array(),
+      isLE: true,
+    });
+  }
+
+  console.log('✔ RENDER Extension Protocol verified');
 }
 
 console.log('ALL UNIT TESTS PASSED! 🚀');

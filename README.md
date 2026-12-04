@@ -28,7 +28,7 @@ X-Svelte turns any modern web browser into a full-featured X11 server capable of
   - Inter-client clipboard and selection transfer (`SetSelectionOwner`, `GetSelectionOwner`, `ConvertSelection`, `SelectionNotify`).
   - Window shaping support (`SHAPE` extension cutout regions for irregular windows like `oneko` and `xeyes`).
 - **Wine 10.0 Compatibility**: Runs Windows GUI applications seamlessly in the browser. Wine's multi-threaded client model and modal menu tracking loops (such as Notepad's `File`, `Edit`, `Search`, and `Help` menus) are fully supported.
-- **Live Wire Activity Inspector**: Built-in developer drawer showing real-time X11 protocol wire packets, client connections, opcode dispatch, and event propagation.
+- **Live Wire Activity Inspector & Bandwidth Widget**: Built-in developer drawer showing real-time X11 protocol wire packets, and live taskbar WebSocket bandwidth widget (`↓ / ↑` bytes/sec + session totals).
 
 ---
 
@@ -55,7 +55,7 @@ flowchart TD
 
         subgraph Core["X11 Display Server Core (server.svelte.ts)"]
             Decoder["Protocol Decoder<br/>BinaryReader / Endian Handling"]
-            Dispatcher["Opcode Dispatcher<br/>Core 120 Opcodes + SHAPE"]
+            Dispatcher["Opcode Dispatcher<br/>Core 120 Opcodes + SHAPE/RENDER/RANDR/XInput/XKB/GLX"]
             Serializer["32-Byte Event Serializer<br/>MotionNotify, KeyPress, ConfigureNotify"]
             
             WS -->|Incoming Wire Frames| Decoder
