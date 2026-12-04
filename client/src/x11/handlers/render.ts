@@ -2,6 +2,25 @@ import { OPCODES, RENDER_OPCODES } from '../protocol';
 import { BinaryWriter } from '../buffer';
 import { createHandler } from './types';
 
+function pictOpToComposite(op: number): GlobalCompositeOperation | null {
+  switch (op) {
+    case 0: return 'destination-out';
+    case 1: return 'source-over';
+    case 2: return null;
+    case 3: return 'source-over';
+    case 4: return 'destination-over';
+    case 5: return 'source-in';
+    case 6: return 'destination-in';
+    case 7: return 'source-out';
+    case 8: return 'destination-out';
+    case 9: return 'source-atop';
+    case 10: return 'destination-atop';
+    case 11: return 'xor';
+    case 12: return 'lighter';
+    default: return 'source-over';
+  }
+}
+
 interface RenderPicture {
   id: number;
   drawable: number;
@@ -426,6 +445,9 @@ export const handleRender = createHandler(
         const a16 = reader.readCard16();
         const color = renderColorToRgba(r16, g16, b16, a16);
 
+        const compositeOp = pictOpToComposite(op);
+        if (compositeOp === null) return;
+
         const dstPic = state.pictures.get(dstPid);
         if (!dstPic) return;
         const ctx = server.getDrawableCtx(dstPic.drawable);
@@ -441,17 +463,28 @@ export const handleRender = createHandler(
           const w = reader.readCard16();
           const h = reader.readCard16();
 
-          if (op === 0) {
+          if (op === 0 || op === 1) {
             ctx.clearRect(x, y, w, h);
-          } else if (op === 1) {
-            ctx.clearRect(x, y, w, h);
+          }
+          if (op === 1) {
             ctx.globalCompositeOperation = 'source-over';
             ctx.fillStyle = color.css;
             ctx.fillRect(x, y, w, h);
-          } else {
-            ctx.globalCompositeOperation = 'source-over';
-            ctx.fillStyle = color.css;
-            ctx.fillRect(x, y, w, h);
+          } else if (op !== 0) {
+            if (op === 5 || op === 6 || op === 7) {
+              ctx.save();
+              ctx.beginPath();
+              ctx.rect(x, y, w, h);
+              ctx.clip();
+              ctx.globalCompositeOperation = compositeOp;
+              ctx.fillStyle = color.css;
+              ctx.fillRect(x, y, w, h);
+              ctx.restore();
+            } else {
+              ctx.globalCompositeOperation = compositeOp;
+              ctx.fillStyle = color.css;
+              ctx.fillRect(x, y, w, h);
+            }
           }
         }
         ctx.restore();
@@ -473,6 +506,9 @@ export const handleRender = createHandler(
         const width = reader.readCard16();
         const height = reader.readCard16();
 
+        const compositeOp = pictOpToComposite(op);
+        if (compositeOp === null) return;
+
         const dstPic = state.pictures.get(dstPid);
         const srcPic = state.pictures.get(srcPid);
         if (!dstPic) return;
@@ -487,15 +523,21 @@ export const handleRender = createHandler(
         const finalX = dstX + dstOff.x;
         const finalY = dstY + dstOff.y;
 
-        if (op === 0) {
+        if (op === 0 || op === 1) {
           dstCtx.clearRect(finalX, finalY, width, height);
-          dstCtx.restore();
-          return;
-        } else if (op === 1) {
-          dstCtx.clearRect(finalX, finalY, width, height);
+        }
+        if (op === 1) {
           dstCtx.globalCompositeOperation = 'source-over';
-        } else {
-          dstCtx.globalCompositeOperation = 'source-over';
+        } else if (op !== 0) {
+          if (op === 5 || op === 6 || op === 7) {
+            dstCtx.save();
+            dstCtx.beginPath();
+            dstCtx.rect(finalX, finalY, width, height);
+            dstCtx.clip();
+            dstCtx.globalCompositeOperation = compositeOp;
+          } else {
+            dstCtx.globalCompositeOperation = compositeOp;
+          }
         }
 
         const applySourceToCtx = (targetCtx: CanvasRenderingContext2D, dx: number, dy: number, dw: number, dh: number) => {
@@ -633,7 +675,7 @@ export const handleRender = createHandler(
                   sCtx.save();
                   sCtx.translate(-maskX, -maskY);
                   sCtx.transform(maskPic.transform.a, maskPic.transform.b, maskPic.transform.c, maskPic.transform.d, maskPic.transform.e, maskPic.transform.f);
-                  sCtx.drawImage(maskCanvas, maskX + mOff.x, maskY + mOff.y, width, height, 0, 0, width, height);
+                  sCtx.drawImage(maskCanvas, 0, 0);
                   sCtx.restore();
                 } else {
                   sCtx.drawImage(maskCanvas, maskX + mOff.x, maskY + mOff.y, width, height, 0, 0, width, height);
@@ -646,6 +688,9 @@ export const handleRender = createHandler(
           applySourceToCtx(dstCtx, finalX, finalY, width, height);
         }
 
+        if (op === 5 || op === 6 || op === 7) {
+          dstCtx.restore();
+        }
         dstCtx.restore();
         return;
       }
@@ -659,6 +704,9 @@ export const handleRender = createHandler(
         const srcX = reader.readInt16();
         const srcY = reader.readInt16();
 
+        const compositeOp = pictOpToComposite(op);
+        if (compositeOp === null) return;
+
         const dstPic = state.pictures.get(dstPid);
         if (!dstPic) return;
         const ctx = server.getDrawableCtx(dstPic.drawable);
@@ -667,13 +715,7 @@ export const handleRender = createHandler(
 
         ctx.save();
         applyClip(ctx, dstPic, dstOff);
-
-        if (op === 0) {
-          // op === 0 (Clear) trapezoids - handled by path clearing or source-over
-          ctx.globalCompositeOperation = 'destination-out';
-        } else {
-          ctx.globalCompositeOperation = 'source-over';
-        }
+        ctx.globalCompositeOperation = compositeOp;
 
         const srcPic = state.pictures.get(srcPid);
         ctx.imageSmoothingEnabled = srcPic?.filter !== 'nearest';
@@ -829,6 +871,9 @@ export const handleRender = createHandler(
         const srcX = reader.readInt16();
         const srcY = reader.readInt16();
 
+        const compositeOp = pictOpToComposite(op);
+        if (compositeOp === null) return;
+
         const dstPic = state.pictures.get(dstPid);
         const srcPic = state.pictures.get(srcPid);
         if (!dstPic) return;
@@ -838,11 +883,7 @@ export const handleRender = createHandler(
 
         ctx.save();
         applyClip(ctx, dstPic, dstOff);
-        if (op === 0) {
-          ctx.globalCompositeOperation = 'destination-out';
-        } else {
-          ctx.globalCompositeOperation = 'source-over';
-        }
+        ctx.globalCompositeOperation = compositeOp;
 
         let curX = dstOff.x;
         let curY = dstOff.y;
