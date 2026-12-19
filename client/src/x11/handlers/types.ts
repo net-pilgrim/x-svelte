@@ -35,8 +35,12 @@ export interface IX11ServerContext {
   clients: Map<number, X11ClientConnection>;
   selections: Map<number, { owner: number; time: number }>;
   xiRawMotionClients: Set<number>;
+  xkbEventClients?: Set<number>;
   pointerGrab: PointerGrab | null;
   keyboardGrab: KeyboardGrab | null;
+  pressedKeycodes?: Set<number>;
+  lockedModifiers?: number;
+  getKeyboardModifierState?(): number;
   readonly clipboardWindowId: number;
   clipboardText: string;
   hostClipboardText: string;
@@ -72,6 +76,7 @@ export interface IX11ServerContext {
   applyShapeMask(win: X11Window | null | undefined): void;
   destroyWindowInternal(wid: number): void;
   focusWindow(windowId: XID): void;
+  sendFocusEvent?(win: X11Window, isIn: boolean): void;
   addLog(msg: string, type: 'info' | 'warn' | 'error' | 'x11'): void;
   getDrawableCtx(did: number): CanvasRenderingContext2D | null;
   getDrawableCanvas(did: number): HTMLCanvasElement | null;
@@ -217,6 +222,7 @@ export type DiscriminatedOpcodeHandler =
   | IOpcodeHandler<typeof OPCODES.ListExtensions>
   | IOpcodeHandler<typeof OPCODES.QueryExtension>
   | IOpcodeHandler<typeof OPCODES.RandR>
+  | IOpcodeHandler<typeof OPCODES.GenericEventExtension>
   | IOpcodeHandler<typeof OPCODES.XInput>
   | IOpcodeHandler<typeof OPCODES.BigRequests>
   | IOpcodeHandler<typeof OPCODES.Sync>

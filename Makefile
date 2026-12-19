@@ -8,7 +8,7 @@ build-client:
 	cd client && npm install && npm run build
 
 build-go:
-	cd server/go && go build -o x11-bridge main.go
+	cd server/go && go build -o x11-bridge .
 
 run-go: build-client build-go
 	cd server/go && ./x11-bridge -static ../../client/dist

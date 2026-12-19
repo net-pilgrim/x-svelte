@@ -13,7 +13,7 @@ WORKDIR /app/server/go
 COPY server/go/go.mod server/go/go.sum* ./
 RUN go mod download || true
 COPY server/go/ ./
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /app/x11-bridge main.go
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /app/x11-bridge .
 
 # ==============================================================================
 # Stage 2: Build Svelte 5 In-Browser X11 UI (Node 24 Builder)
@@ -33,6 +33,7 @@ FROM debian:bookworm-slim AS base-wine
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV DISPLAY=:10
+ENV CUPS_SERVER=127.0.0.1:6631
 ENV WINEDEBUG=-all
 
 # Install:
@@ -89,6 +90,14 @@ RUN DISPLAY= WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init && \
 USER root
 WORKDIR /app
 
+# Install CUPS client library (for Wine winspool.drv) and Ghostscript (PostScript -> PDF)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libcups2 \
+        ghostscript && \
+    mkdir -p /etc/cups && \
+    printf 'ServerName 127.0.0.1:6631\n' > /etc/cups/client.conf && \
+    rm -rf /var/lib/apt/lists/*
+
 # Copy helper scripts & entrypoint into base image (stable, rarely change)
 COPY --chown=appuser:appuser scripts/ /app/scripts/
 COPY --chown=appuser:appuser entrypoint.sh /app/entrypoint.sh
@@ -113,7 +122,8 @@ USER appuser
 # Expose network ports:
 #   6080: Web UI & WebSocket endpoint (http://<host>:6080 and ws://<host>:6080/ws)
 #   6010: X11 Display :10 (tcp://<host>:6010 for external DISPLAY=host:10 clients)
-EXPOSE 6080 6010
+#   6631: Virtual IPP PDF printer (CUPS_SERVER=127.0.0.1:6631)
+EXPOSE 6080 6010 6631
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["/app/x11-bridge", "-bind", "0.0.0.0", "-ws-port", "6080", "-display", "10", "-static", "/app/client/dist"]

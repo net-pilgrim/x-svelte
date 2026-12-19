@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { serverState } from '../x11/server.svelte';
+  import { KEYBOARD_LAYOUTS } from '../x11/keysyms';
   import type { X11Window } from '../x11/types';
   import Window from './Window.svelte';
   import { loadWMConfig, defaultWMConfig, type WMConfig } from '../config/wm-config';
@@ -32,6 +33,9 @@
   let uploadingFiles = $state(false);
   let isDragOverFiles = $state(false);
   let fileInputEl = $state<HTMLInputElement | null>(null);
+  let imeInputEl = $state<HTMLTextAreaElement | null>(null);
+  let isComposing = false;
+  let lastKeydownHandled = false;
 
   async function loadFiles(subPath = filesPath) {
     filesLoading = true;
@@ -265,6 +269,7 @@
   );
 
   onMount(() => {
+    serverState.initKeyboardLayout();
     (async () => {
       try {
         wmConfig = await loadWMConfig();
@@ -320,6 +325,7 @@
   });
 
   async function launchApp(app: string) {
+    showHarness = false;
     launchStatus = `Launching ${app}...`;
     try {
       const res = await fetch(`/api/launch?app=${encodeURIComponent(app)}`);
@@ -420,36 +426,100 @@
       serverState.handleButtonEvent(serverState.pointerGrab.grabWindowId, e, false);
     }
   }}
+  onblur={() => serverState.releaseAllKeys()}
   onkeydown={(e) => {
     const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') &&
+      !target.classList.contains('x11-dummy-input')
+    ) {
+      return;
+    }
+    if (isComposing || e.isComposing || e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified' || e.keyCode === 229) {
+      lastKeydownHandled = false;
       return;
     }
     const winId = serverState.keyboardGrab?.grabWindowId || serverState.inputFocusWindowId || serverState.activeWindowId || (topLevelWindows.length > 0 ? topLevelWindows[topLevelWindows.length - 1].id : null);
     if (winId) {
-      // Prevent browser default actions (scrolling, tabbing away, etc.) when interacting with an active X11 window
-      if (
-        ['Backspace', 'Tab', 'Enter', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape'].includes(e.code) ||
-        (e.ctrlKey && ['KeyC', 'KeyD', 'KeyZ', 'KeyL'].includes(e.code))
-      ) {
+      // Prevent browser default actions (scrolling, menus, tabbing, quick-find, app shortcuts)
+      // while leaving Ctrl+V (paste event for clipboard sync) and browser DevTools untouched.
+      const isNavOrFn =
+        ['Backspace', 'Tab', 'Enter', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape',
+         'Home', 'End', 'PageUp', 'PageDown', 'Insert', 'Delete', 'ContextMenu',
+         'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11'].includes(e.code) ||
+        (!e.ctrlKey && !e.altKey && !e.metaKey && (e.code === 'Slash' || e.code === 'Quote'));
+      const isAppCtrlShortcut =
+        e.ctrlKey && !e.metaKey &&
+        !(e.code === 'KeyV') &&
+        !(e.shiftKey && ['KeyI', 'KeyJ'].includes(e.code)) &&
+        ['KeyA', 'KeyB', 'KeyC', 'KeyD', 'KeyE', 'KeyF', 'KeyG', 'KeyH', 'KeyI', 'KeyK',
+         'KeyL', 'KeyN', 'KeyO', 'KeyP', 'KeyS', 'KeyU', 'KeyW', 'KeyX', 'KeyY', 'KeyZ'].includes(e.code);
+      if (isNavOrFn || e.altKey || isAppCtrlShortcut) {
         e.preventDefault();
       }
+      lastKeydownHandled = true;
       serverState.handleKeyEvent(winId, e, true);
     }
   }}
   onkeyup={(e) => {
     const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') &&
+      !target.classList.contains('x11-dummy-input')
+    ) {
+      return;
+    }
+    lastKeydownHandled = false;
+    if (isComposing || e.isComposing || e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified' || e.keyCode === 229) {
       return;
     }
     const winId = serverState.keyboardGrab?.grabWindowId || serverState.inputFocusWindowId || serverState.activeWindowId || (topLevelWindows.length > 0 ? topLevelWindows[topLevelWindows.length - 1].id : null);
     if (winId) {
+      if (e.code === 'AltLeft' || e.code === 'AltRight') {
+        e.preventDefault();
+      }
       serverState.handleKeyEvent(winId, e, false);
     }
   }}
 />
 
 <div class="x11-desktop">
+  <!-- Hidden IME / Mobile Keyboard Input Capture -->
+  <textarea
+    bind:this={imeInputEl}
+    class="x11-dummy-input"
+    aria-label="X11 keyboard and IME input"
+    autocomplete="off"
+    autocapitalize="off"
+    spellcheck="false"
+    oncompositionstart={() => {
+      isComposing = true;
+    }}
+    oncompositionend={(e) => {
+      isComposing = false;
+      const text = e.data || imeInputEl?.value || '';
+      if (imeInputEl) imeInputEl.value = '';
+      if (text) serverState.handleTextInput(text);
+    }}
+    oninput={(e) => {
+      if (isComposing) return;
+      const ie = e as unknown as InputEvent;
+      if (!lastKeydownHandled) {
+        if (ie.inputType === 'insertText' && ie.data) {
+          serverState.handleTextInput(ie.data);
+        } else if (ie.inputType === 'deleteContentBackward') {
+          serverState.sendKeycodeTap(22);
+        } else if (ie.inputType === 'insertLineBreak') {
+          serverState.sendKeycodeTap(36);
+        }
+      }
+      lastKeydownHandled = false;
+      if (imeInputEl) imeInputEl.value = '';
+    }}
+  ></textarea>
+
   <!-- WindowMaker 48px Left Edge Dock -->
   <aside class="wm-dock" aria-label="WindowMaker Dock">
     <div class="wm-dock-group">
@@ -564,6 +634,23 @@
     <div class="launch-toast">{launchStatus}</div>
   {/if}
 
+  {#if serverState.pendingPrintJobs.length > 0}
+    <div class="print-toast-stack">
+      {#each serverState.pendingPrintJobs as job (job.id)}
+        <div class="print-toast">
+          <span class="print-toast-title" title={job.title}>
+            🖨️ {job.title} ({Math.max(1, Math.round(job.bytes / 1024))} KB)
+          </span>
+          <div class="print-toast-actions">
+            <button class="print-toast-btn primary" onclick={() => serverState.triggerBrowserPrint(job)}>Print</button>
+            <a class="print-toast-btn" href={job.url} target="_blank" rel="noopener">PDF</a>
+            <button class="print-toast-btn" onclick={() => serverState.dismissPrintJob(job.id)} aria-label="Dismiss">✕</button>
+          </div>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
   {#if serverState.sessionSuperseded}
     <div class="session-superseded-banner">
       <div class="superseded-content">
@@ -584,6 +671,11 @@
     class="desktop-workspace"
     bind:this={workspaceEl}
     oncontextmenu={handleWorkspaceContextMenu}
+    onwheel={(e) => {
+      if (serverState.pointerGrab && !(e.target as HTMLElement)?.closest?.('.x11-viewport')) {
+        serverState.handleWheelEvent(serverState.pointerGrab.grabWindowId, e);
+      }
+    }}
     ondragover={handleWorkspaceDragOver}
     ondragleave={handleWorkspaceDragLeave}
     ondrop={handleWorkspaceDrop}
@@ -861,6 +953,27 @@
     </div>
 
     <div class="taskbar-stats">
+      <div class="taskbar-kbd" title="Keyboard Layout & IME Input">
+        <button
+          class="kbd-ime-btn"
+          onclick={() => imeInputEl?.focus({ preventScroll: true })}
+          title="Focus IME / On-screen Keyboard"
+          aria-label="Focus IME / On-screen Keyboard"
+        >⌨️</button>
+        <select
+          class="kbd-layout-select"
+          value={serverState.keyboardLayout}
+          onchange={(e) => {
+            serverState.setKeyboardLayout((e.currentTarget as HTMLSelectElement).value);
+            imeInputEl?.focus({ preventScroll: true });
+          }}
+          aria-label="Keyboard layout"
+        >
+          {#each KEYBOARD_LAYOUTS as layout}
+            <option value={layout.id}>{layout.label}</option>
+          {/each}
+        </select>
+      </div>
       <span class="taskbar-bw" title="Session total — RX: {formatBytes(serverState.bandwidth.rxTotal)} | TX: {formatBytes(serverState.bandwidth.txTotal)}">
         <span class="bw-rx">↓ {formatBytes(serverState.bandwidth.rxBps)}/s</span>
         <span class="bw-tx">↑ {formatBytes(serverState.bandwidth.txBps)}/s</span>
@@ -1181,6 +1294,62 @@
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
     z-index: 9500;
     pointer-events: none;
+  }
+
+  .print-toast-stack {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 9600;
+  }
+
+  .print-toast {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: rgba(24, 26, 30, 0.92);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid #454852;
+    color: #cdd6f4;
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+  }
+
+  .print-toast-title {
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+
+  .print-toast-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .print-toast-btn {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #cdd6f4;
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    cursor: pointer;
+    text-decoration: none;
+  }
+
+  .print-toast-btn.primary {
+    background: rgba(137, 180, 250, 0.2);
+    border-color: rgba(137, 180, 250, 0.45);
+    color: #89b4fa;
   }
 
   .session-superseded-banner {
@@ -2119,6 +2288,53 @@
 
   .bw-tx {
     color: #79c0ff;
+  }
+
+  .x11-dummy-input {
+    position: fixed;
+    left: -9999px;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+    border: 0;
+    padding: 0;
+    resize: none;
+  }
+
+  .taskbar-kbd {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .kbd-ime-btn {
+    background: transparent;
+    border: none;
+    padding: 0 2px;
+    cursor: pointer;
+    font-size: 12px;
+    line-height: 1;
+    color: #cdd6f4;
+  }
+
+  .kbd-layout-select {
+    background: transparent;
+    color: #cdd6f4;
+    border: none;
+    font-size: 11px;
+    outline: none;
+    cursor: pointer;
+    padding: 1px 2px;
+  }
+
+  .kbd-layout-select option {
+    background: #18191d;
+    color: #cdd6f4;
   }
 
   @keyframes toast-fade {

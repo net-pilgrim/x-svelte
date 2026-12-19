@@ -121,6 +121,7 @@ export const OPCODES = {
   SetModifierMapping: 118,
   GetModifierMapping: 119,
   NoOperation: 127,
+  GenericEventExtension: 128,
   RandR: 140,
   XInput: 131,
   BigRequests: 133,
@@ -312,6 +313,7 @@ export const OPCODE_CATEGORY_MAP: Record<number, OpcodeCategory> = {
   [OPCODES.KillClient]: OpcodeCategory.System,
   [OPCODES.NoOperation]: OpcodeCategory.System,
   [OPCODES.RandR]: OpcodeCategory.Extension,
+  [OPCODES.GenericEventExtension]: OpcodeCategory.Extension,
   [OPCODES.XInput]: OpcodeCategory.Extension,
   [OPCODES.BigRequests]: OpcodeCategory.Extension,
   [OPCODES.Sync]: OpcodeCategory.Extension,
@@ -967,14 +969,156 @@ export const XINPUT_DEVICE_USE = {
   FloatingSlave: 5,
 } as const;
 
+export const XI2_EVENTS = {
+  DeviceChanged: 1,
+  KeyPress: 2,
+  KeyRelease: 3,
+  ButtonPress: 4,
+  ButtonRelease: 5,
+  Motion: 6,
+  Enter: 7,
+  Leave: 8,
+  FocusIn: 9,
+  FocusOut: 10,
+  HierarchyChanged: 11,
+  PropertyEvent: 12,
+  RawKeyPress: 13,
+  RawKeyRelease: 14,
+  RawButtonPress: 15,
+  RawButtonRelease: 16,
+  RawMotion: 17,
+} as const;
+
+function coreStateToXI2ButtonByte(state: number): number {
+  let mask = 0;
+  if (state & 0x100) mask |= 1 << 1;
+  if (state & 0x200) mask |= 1 << 2;
+  if (state & 0x400) mask |= 1 << 3;
+  if (state & 0x800) mask |= 1 << 4;
+  if (state & 0x1000) mask |= 1 << 5;
+  return mask;
+}
+
+export function serializeXIDeviceEvent(
+  evtype: number,
+  deviceId: number,
+  seq: number,
+  time: number,
+  detail: number,
+  rootId: number,
+  eventWinId: number,
+  childId: number,
+  rootX: number,
+  rootY: number,
+  eventX: number,
+  eventY: number,
+  state: number,
+  isLE = true
+): Uint8Array {
+  const w = new BinaryWriter(84, isLE);
+  w.writeCard8(35); // GenericEvent
+  w.writeCard8(OPCODES.XInput);
+  w.writeCard16(seq);
+  w.writeCard32(13); // (84 - 32) / 4 = 12 fixed + 1 button word
+  w.writeCard16(evtype);
+  w.writeCard16(deviceId);
+  w.writeCard32(time);
+  w.writeCard32(detail);
+  w.writeCard32(rootId);
+  w.writeCard32(eventWinId);
+  w.writeCard32(childId);
+  w.writeInt32(Math.round(rootX * 65536));
+  w.writeInt32(Math.round(rootY * 65536));
+  w.writeInt32(Math.round(eventX * 65536));
+  w.writeInt32(Math.round(eventY * 65536));
+  w.writeCard16(1); // buttons_len (1 * 4 bytes)
+  w.writeCard16(0); // valuators_len
+  w.writeCard16(deviceId); // sourceid
+  w.writeCard16(0); // pad0
+  w.writeCard32(0); // flags
+  // ModifierInfo: base, latched, locked, effective
+  w.writeCard32(state & 0xed);
+  w.writeCard32(0);
+  w.writeCard32(state & 0x12);
+  w.writeCard32(state & 0xff);
+  // GroupInfo: base, latched, locked, effective
+  w.writeCard8(0);
+  w.writeCard8(0);
+  w.writeCard8(0);
+  w.writeCard8(0);
+  // Button mask (4 bytes, byte-indexed)
+  w.writeCard8(coreStateToXI2ButtonByte(state));
+  w.writeCard8(0);
+  w.writeCard8(0);
+  w.writeCard8(0);
+  return w.toUint8Array();
+}
+
+export function serializeXICrossingEvent(
+  evtype: number,
+  deviceId: number,
+  seq: number,
+  time: number,
+  rootId: number,
+  eventWinId: number,
+  childId: number,
+  rootX: number,
+  rootY: number,
+  eventX: number,
+  eventY: number,
+  state: number,
+  mode = 0,
+  detail = 3,
+  focus = false,
+  isLE = true
+): Uint8Array {
+  const w = new BinaryWriter(76, isLE);
+  w.writeCard8(35); // GenericEvent
+  w.writeCard8(OPCODES.XInput);
+  w.writeCard16(seq);
+  w.writeCard32(11); // (76 - 32) / 4 = 10 fixed + 1 button word
+  w.writeCard16(evtype);
+  w.writeCard16(deviceId);
+  w.writeCard32(time);
+  w.writeCard16(deviceId); // sourceid
+  w.writeCard8(mode);
+  w.writeCard8(detail);
+  w.writeCard32(rootId);
+  w.writeCard32(eventWinId);
+  w.writeCard32(childId);
+  w.writeInt32(Math.round(rootX * 65536));
+  w.writeInt32(Math.round(rootY * 65536));
+  w.writeInt32(Math.round(eventX * 65536));
+  w.writeInt32(Math.round(eventY * 65536));
+  w.writeCard8(1); // same_screen
+  w.writeCard8(focus ? 1 : 0);
+  w.writeCard16(1); // buttons_len (1 * 4 bytes)
+  // ModifierInfo
+  w.writeCard32(state & 0xed);
+  w.writeCard32(0);
+  w.writeCard32(state & 0x12);
+  w.writeCard32(state & 0xff);
+  // GroupInfo
+  w.writeCard8(0);
+  w.writeCard8(0);
+  w.writeCard8(0);
+  w.writeCard8(0);
+  // Button mask (4 bytes, byte-indexed)
+  w.writeCard8(coreStateToXI2ButtonByte(state));
+  w.writeCard8(0);
+  w.writeCard8(0);
+  w.writeCard8(0);
+  return w.toUint8Array();
+}
+
 export const XKB_OPCODES = {
   UseExtension: 0,
   SelectEvents: 1,
   Bell: 3,
   GetState: 4,
   LatchLockState: 5,
-  SetControls: 6,
-  GetControls: 7,
+  GetControls: 6,
+  SetControls: 7,
   GetMap: 8,
   SetMap: 9,
   GetCompatMap: 10,
@@ -994,6 +1138,31 @@ export const XKB_OPCODES = {
   GetDeviceInfo: 24,
   SetDeviceInfo: 25,
 } as const;
+
+export function serializeXkbMapNotify(
+  seq: number,
+  time: number,
+  firstKeySym: number,
+  nKeySyms: number,
+  isLE = true
+): Uint8Array {
+  const w = new BinaryWriter(32, isLE);
+  w.writeCard8(85); // XKEYBOARD firstEvent
+  w.writeCard8(1); // XkbMapNotify
+  w.writeCard16(seq);
+  w.writeCard32(time);
+  w.writeCard8(3); // deviceID = Master Keyboard
+  w.writeCard8(0); // ptrBtnActions
+  w.writeCard16(0x03); // changed = XkbKeyTypesMask | XkbKeySymsMask
+  w.writeCard8(8); // minKeyCode
+  w.writeCard8(255); // maxKeyCode
+  w.writeCard8(0); // firstType
+  w.writeCard8(4); // nTypes
+  w.writeCard8(firstKeySym & 0xff);
+  w.writeCard8(nKeySyms & 0xff);
+  for (let i = 0; i < 14; i++) w.writeCard8(0);
+  return w.toUint8Array();
+}
 
 export const GLX_OPCODES = {
   Render: 1,

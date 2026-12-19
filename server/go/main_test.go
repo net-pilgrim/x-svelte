@@ -359,3 +359,409 @@ func TestX11SwapDetector(t *testing.T) {
 		t.Fatal("complete GLX SwapBuffers must trigger swap")
 	}
 }
+
+func TestWebSocketZstdCompression(t *testing.T) {
+	// 1. Small frames (< zstdMinBytes) stay uncompressed
+	small := make([]byte, 32)
+	small[0] = MsgData
+	if got := encodeZstdFrame(small); got[0] != MsgData || len(got) != len(small) {
+		t.Fatalf("expected small frame to stay raw, got op=%d len=%d", got[0], len(got))
+	}
+
+	// 2. Large compressible frame wraps in MsgZstd and round-trips cleanly
+	large := make([]byte, 5+4096)
+	large[0] = MsgData
+	binary.BigEndian.PutUint32(large[1:5], 7)
+	copy(large[5:], bytes.Repeat([]byte("X11_PIXEL_ROW_"), 290))
+	encoded := encodeZstdFrame(large)
+	if encoded[0] != MsgZstd {
+		t.Fatalf("expected MsgZstd (%d), got %d", MsgZstd, encoded[0])
+	}
+	if len(encoded) >= len(large)/4 {
+		t.Fatalf("expected strong zstd compression, raw=%d compressed=%d", len(large), len(encoded))
+	}
+	decoded, err := decodeZstd(encoded[1:])
+	if err != nil {
+		t.Fatalf("decodeZstd failed: %v", err)
+	}
+	if !bytes.Equal(decoded, large) {
+		t.Fatalf("decoded payload mismatch")
+	}
+	if _, err := decodeZstd([]byte{0x00, 0x01, 0x02}); err == nil {
+		t.Fatalf("expected error on corrupt zstd frame")
+	}
+
+	// 3. End-to-end /ws?compress=zstd bidirectional frame delivery
+	origHub := hub
+	hub = newHub()
+	defer func() { hub = origHub }()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", handleWS)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?compress=zstd"
+	ws, resp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": []string{srv.URL}})
+	if err != nil {
+		t.Fatalf("zstd WS dial failed: %v", err)
+	}
+	defer ws.Close()
+	if strings.Contains(resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate") {
+		t.Fatalf("expected permessage-deflate disabled for zstd socket, got %q", resp.Header.Get("Sec-WebSocket-Extensions"))
+	}
+
+	x11ServerSide, x11AppSide := net.Pipe()
+	defer x11ServerSide.Close()
+	defer x11AppSide.Close()
+	cid := hub.registerX11Client(x11ServerSide)
+
+	// Read MsgConnect (small -> uncompressed)
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, f0, err := ws.ReadMessage()
+	if err != nil || f0[0] != MsgConnect {
+		t.Fatalf("expected raw MsgConnect, got err=%v op=%v", err, f0)
+	}
+
+	// Broadcast large MsgData -> must arrive as MsgZstd and decode to exact frame
+	pkt := make([]byte, 5+2048)
+	pkt[0] = MsgData
+	binary.BigEndian.PutUint32(pkt[1:5], cid)
+	copy(pkt[5:], bytes.Repeat([]byte("ABCD1234"), 256))
+	hub.recordAndBroadcast(cid, pkt, false)
+
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, f1, err := ws.ReadMessage()
+	if err != nil {
+		t.Fatalf("read compressed frame failed: %v", err)
+	}
+	if f1[0] != MsgZstd {
+		t.Fatalf("expected server to send MsgZstd frame, got op=%d len=%d", f1[0], len(f1))
+	}
+	dec1, err := decodeZstd(f1[1:])
+	if err != nil || !bytes.Equal(dec1, pkt) {
+		t.Fatalf("decoded server frame mismatch: err=%v", err)
+	}
+
+	// Send MsgZstd-wrapped MsgData from browser -> server -> X11 pipe
+	inMsg := make([]byte, 5+256)
+	inMsg[0] = MsgData
+	binary.BigEndian.PutUint32(inMsg[1:5], cid)
+	copy(inMsg[5:], bytes.Repeat([]byte("ZSTD_IN!"), 32))
+	zIn := encodeZstdFrame(inMsg)
+	if zIn[0] != MsgZstd {
+		t.Fatalf("expected inbound test frame to compress")
+	}
+	if err := ws.WriteMessage(websocket.BinaryMessage, zIn); err != nil {
+		t.Fatalf("write zstd frame failed: %v", err)
+	}
+	gotBuf := make([]byte, 256)
+	_ = x11AppSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(x11AppSide, gotBuf); err != nil {
+		t.Fatalf("X11 client read failed: %v", err)
+	}
+	if !bytes.Equal(gotBuf, inMsg[5:]) {
+		t.Fatalf("X11 client received wrong bytes after zstd decode")
+	}
+}
+
+func buildTestIPPReq(op uint16, reqID uint32, attrs map[string]string, jobID int32, doc []byte) []byte {
+	w := &ippWriter{}
+	w.buf.WriteByte(2)
+	w.buf.WriteByte(0)
+	_ = binary.Write(&w.buf, binary.BigEndian, op)
+	_ = binary.Write(&w.buf, binary.BigEndian, reqID)
+	w.group(ippTagOperation)
+	w.str(ippTagCharset, "attributes-charset", "utf-8")
+	w.str(ippTagLanguage, "attributes-natural-language", "en")
+	for k, v := range attrs {
+		tag := ippTagName
+		if k == "document-format" {
+			tag = ippTagMimeMedia
+		}
+		w.str(tag, k, v)
+	}
+	if jobID > 0 {
+		w.int32(ippTagInteger, "job-id", jobID)
+	}
+	w.buf.WriteByte(ippTagEnd)
+	w.buf.Write(doc)
+	return w.buf.Bytes()
+}
+
+func TestVirtualIPPPrinterAndPrintAPI(t *testing.T) {
+	origHub := hub
+	hub = newHub()
+	printerStore.clear()
+	defer func() {
+		hub = origHub
+		printerStore.clear()
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", handleWS)
+	registerPrintRoutes(mux)
+	webSrv := httptest.NewServer(mux)
+	defer webSrv.Close()
+
+	ippSrv := httptest.NewServer(http.HandlerFunc(handleIPP))
+	defer ippSrv.Close()
+
+	// 1. PPD endpoint
+	ppdResp, err := http.Get(ippSrv.URL + "/printers/X-Svelte.ppd")
+	if err != nil || ppdResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET PPD failed: err=%v resp=%v", err, ppdResp)
+	}
+	ppdBody, _ := io.ReadAll(ppdResp.Body)
+	ppdResp.Body.Close()
+	if !strings.Contains(string(ppdBody), "*cupsFilter2:") {
+		t.Fatalf("expected valid PPD body")
+	}
+
+	// 2. CUPS-Get-Printers returns successful-ok with printer-name X-Svelte
+	listReq := buildTestIPPReq(ippOpCupsGetPrinters, 1, nil, 0, nil)
+	listResp, err := http.Post(ippSrv.URL+"/", "application/ipp", bytes.NewReader(listReq))
+	if err != nil || listResp.StatusCode != http.StatusOK {
+		t.Fatalf("CUPS-Get-Printers failed: err=%v resp=%v", err, listResp)
+	}
+	listRaw, _ := io.ReadAll(listResp.Body)
+	listResp.Body.Close()
+	if binary.BigEndian.Uint16(listRaw[2:4]) != ippStatusOK || !bytes.Contains(listRaw, []byte("X-Svelte Browser Printer")) {
+		t.Fatalf("unexpected CUPS-Get-Printers response")
+	}
+
+	// 3. Connect browser WebSocket with session cookie to receive MsgPrintJob
+	sid := "abcdef0123456789abcdef0123456789"
+	wsURL := "ws" + strings.TrimPrefix(webSrv.URL, "http") + "/ws"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{
+		"Origin": []string{webSrv.URL},
+		"Cookie": []string{sessionCookieName + "=" + sid},
+	})
+	if err != nil {
+		t.Fatalf("WS dial failed: %v", err)
+	}
+	defer ws.Close()
+
+	// 4. Print-Job with PDF payload -> notifies browser & serves PDF to owner only
+	samplePDF := []byte("%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n")
+	pjReq := buildTestIPPReq(ippOpPrintJob, 2, map[string]string{
+		"job-name":        "Quarterly Report",
+		"document-format": "application/pdf",
+	}, 0, samplePDF)
+	pjResp, err := http.Post(ippSrv.URL+"/printers/X-Svelte", "application/ipp", bytes.NewReader(pjReq))
+	if err != nil || pjResp.StatusCode != http.StatusOK {
+		t.Fatalf("Print-Job failed: err=%v resp=%v", err, pjResp)
+	}
+	pjRaw, _ := io.ReadAll(pjResp.Body)
+	pjResp.Body.Close()
+	if binary.BigEndian.Uint16(pjRaw[2:4]) != ippStatusOK {
+		t.Fatalf("expected IPP OK on Print-Job, got 0x%04x", binary.BigEndian.Uint16(pjRaw[2:4]))
+	}
+
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, frame, err := ws.ReadMessage()
+	if err != nil || frame[0] != MsgPrintJob {
+		t.Fatalf("expected MsgPrintJob over WS, got err=%v frame=%v", err, frame)
+	}
+	var jobMeta struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+		URL   string `json:"url"`
+		Bytes int    `json:"bytes"`
+	}
+	if err := json.Unmarshal(frame[1:], &jobMeta); err != nil {
+		t.Fatalf("unmarshal print job metadata failed: %v", err)
+	}
+	if jobMeta.Title != "Quarterly Report" || jobMeta.Bytes != len(samplePDF) {
+		t.Fatalf("unexpected print metadata: %+v", jobMeta)
+	}
+
+	// Foreign session must get 403
+	badReq, _ := http.NewRequest(http.MethodGet, webSrv.URL+jobMeta.URL, nil)
+	badReq.Header.Set("Cookie", sessionCookieName+"=00000000000000000000000000000000")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign session on /api/print, got %d", badResp.StatusCode)
+	}
+
+	// Owner session gets exact PDF with inline Content-Disposition
+	okReq, _ := http.NewRequest(http.MethodGet, webSrv.URL+jobMeta.URL, nil)
+	okReq.Header.Set("Cookie", sessionCookieName+"="+sid)
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil || okResp.StatusCode != http.StatusOK {
+		t.Fatalf("owner /api/print failed: err=%v resp=%v", err, okResp)
+	}
+	gotPDF, _ := io.ReadAll(okResp.Body)
+	okResp.Body.Close()
+	if okResp.Header.Get("Content-Type") != "application/pdf" || !bytes.Equal(gotPDF, samplePDF) {
+		t.Fatalf("unexpected PDF response: ct=%q bytes=%d", okResp.Header.Get("Content-Type"), len(gotPDF))
+	}
+
+	// 5. Two-step Create-Job -> Send-Document with plain text -> wraps as valid PDF
+	cjReq := buildTestIPPReq(ippOpCreateJob, 3, map[string]string{"job-name": "Notes"}, 0, nil)
+	cjResp, err := http.Post(ippSrv.URL+"/printers/X-Svelte", "application/ipp", bytes.NewReader(cjReq))
+	if err != nil || cjResp.StatusCode != http.StatusOK {
+		t.Fatalf("Create-Job failed: err=%v", err)
+	}
+	cjResp.Body.Close()
+
+	sdReq := buildTestIPPReq(ippOpSendDocument, 4, map[string]string{"document-format": "text/plain"}, 2, []byte("Hello X-Svelte Printer\nLine 2"))
+	sdResp, err := http.Post(ippSrv.URL+"/printers/X-Svelte", "application/ipp", bytes.NewReader(sdReq))
+	if err != nil || sdResp.StatusCode != http.StatusOK {
+		t.Fatalf("Send-Document failed: err=%v", err)
+	}
+	sdResp.Body.Close()
+
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, frame2, err := ws.ReadMessage()
+	if err != nil || frame2[0] != MsgPrintJob {
+		t.Fatalf("expected second MsgPrintJob, got err=%v", err)
+	}
+	var jobMeta2 struct {
+		URL string `json:"url"`
+	}
+	_ = json.Unmarshal(frame2[1:], &jobMeta2)
+	txtReq, _ := http.NewRequest(http.MethodGet, webSrv.URL+jobMeta2.URL, nil)
+	txtReq.Header.Set("Cookie", sessionCookieName+"="+sid)
+	txtResp, err := http.DefaultClient.Do(txtReq)
+	if err != nil || txtResp.StatusCode != http.StatusOK {
+		t.Fatalf("text PDF fetch failed: err=%v", err)
+	}
+	txtPDF, _ := io.ReadAll(txtResp.Body)
+	txtResp.Body.Close()
+	if !bytes.HasPrefix(txtPDF, []byte("%PDF-1.4")) || !bytes.Contains(txtPDF, []byte("Hello X-Svelte Printer")) {
+		t.Fatalf("expected wrapped PDF for plain text job")
+	}
+}
+
+func buildTestPutImage(drawable, gc uint32, w, h uint16, dstX, dstY int16, depth byte, pixels []byte) []byte {
+	// Always use BIG-REQUESTS when total > 65535*4 bytes (256x256*4 = 262144 bytes)
+	totalWords := (8 + 20 + len(pixels)) / 4
+	var buf bytes.Buffer
+	if totalWords > 65535 {
+		buf.WriteByte(72) // PutImage
+		buf.WriteByte(2)  // ZPixmap
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(0))
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(totalWords))
+	} else {
+		totalWords = (4 + 20 + len(pixels)) / 4
+		buf.WriteByte(72)
+		buf.WriteByte(2)
+		_ = binary.Write(&buf, binary.LittleEndian, uint16(totalWords))
+	}
+	_ = binary.Write(&buf, binary.LittleEndian, drawable)
+	_ = binary.Write(&buf, binary.LittleEndian, gc)
+	_ = binary.Write(&buf, binary.LittleEndian, w)
+	_ = binary.Write(&buf, binary.LittleEndian, h)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(dstX))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(dstY))
+	buf.WriteByte(0) // leftPad
+	buf.WriteByte(depth)
+	buf.WriteByte(0)
+	buf.WriteByte(0)
+	buf.Write(pixels)
+	return buf.Bytes()
+}
+
+func TestAdaptivePutImageEncoding(t *testing.T) {
+	proc := newX11StreamProcessor(9)
+	var emitted [][]byte
+	var swaps int
+	emit := func(frame []byte, isSwap bool) {
+		emitted = append(emitted, frame)
+		if isSwap {
+			swaps++
+		}
+	}
+
+	// 1. Handshake
+	setup := []byte{0x6c, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	proc.feed(setup, true, emit)
+
+	// 2. High-entropy 256x256 gradient PutImage (depth 24, BIG-REQUESTS), fed in odd-sized chunks
+	w, h := 256, 256
+	photo := make([]byte, w*h*4)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y*w + x) * 4
+			photo[off] = byte(x)              // B
+			photo[off+1] = byte(y)            // G
+			photo[off+2] = byte((x + y) >> 1) // R
+			photo[off+3] = 255
+		}
+	}
+	reqPhoto := buildTestPutImage(0x2000, 0x3000, uint16(w), uint16(h), 12, -4, 24, photo)
+	emitted = nil
+	// Feed in tiny + medium chunks to test header & body reassembly
+	proc.feed(reqPhoto[:2], true, emit)
+	proc.feed(reqPhoto[2:19], true, emit)
+	proc.feed(reqPhoto[19:4096], true, emit)
+	proc.feed(reqPhoto[4096:], true, emit)
+
+	if len(emitted) != 1 || emitted[0][0] != MsgImageBlit {
+		t.Fatalf("expected 1 MsgImageBlit frame for high-entropy PutImage, got %d frames (op0=%v)", len(emitted), func() byte {
+			if len(emitted) > 0 {
+				return emitted[0][0]
+			}
+			return 0
+		}())
+	}
+	blit := emitted[0]
+	if binary.BigEndian.Uint32(blit[5:9]) != 0x2000 ||
+		int16(binary.BigEndian.Uint16(blit[13:15])) != 12 ||
+		int16(binary.BigEndian.Uint16(blit[15:17])) != -4 ||
+		binary.BigEndian.Uint16(blit[17:19]) != 256 ||
+		binary.BigEndian.Uint16(blit[19:21]) != 256 ||
+		blit[21] != imgCodecJPEG {
+		t.Fatalf("unexpected MsgImageBlit header fields")
+	}
+	if len(blit) >= len(photo)/10 || blit[22] != 0xff || blit[23] != 0xd8 {
+		t.Fatalf("expected compact valid JPEG (<10%% raw), got len=%d magic=%x%x", len(blit), blit[22], blit[23])
+	}
+
+	// 3. Low-entropy 256x256 flat UI image -> must stay lossless MsgData
+	flat := bytes.Repeat([]byte{0x1e, 0x1e, 0x2e, 0xff}, w*h)
+	reqFlat := buildTestPutImage(0x2000, 0x3000, uint16(w), uint16(h), 0, 0, 24, flat)
+	emitted = nil
+	proc.feed(reqFlat, true, emit)
+	if len(emitted) != 1 || emitted[0][0] != MsgData || !bytes.Equal(emitted[0][5:], reqFlat) {
+		t.Fatalf("expected low-entropy PutImage to stay lossless MsgData")
+	}
+
+	// 4. Translucent depth-32 ARGB PutImage -> must stay lossless MsgData to preserve alpha
+	argb := make([]byte, len(photo))
+	copy(argb, photo)
+	argb[3] = 128 // semi-transparent
+	reqARGB := buildTestPutImage(0x2000, 0x3000, uint16(w), uint16(h), 0, 0, 32, argb)
+	emitted = nil
+	proc.feed(reqARGB, true, emit)
+	if len(emitted) != 1 || emitted[0][0] != MsgData || !bytes.Equal(emitted[0][5:], reqARGB) {
+		t.Fatalf("expected translucent depth-32 PutImage to stay lossless MsgData")
+	}
+
+	// 5. Small PutImage + GLX SwapBuffers -> both pass through raw and SwapBuffers is detected
+	smallPx := make([]byte, 32*32*4)
+	reqSmall := buildTestPutImage(0x2000, 0x3000, 32, 32, 0, 0, 24, smallPx)
+	swapReq := []byte{143, 11, 3, 0, 1, 0, 0, 0, 2, 0, 0, 0}
+	combined := append(append([]byte{}, reqSmall...), swapReq...)
+	emitted = nil
+	swaps = 0
+	proc.feed(combined, true, emit)
+	var reassembled []byte
+	for _, f := range emitted {
+		if f[0] != MsgData {
+			t.Fatalf("expected raw MsgData for small PutImage + SwapBuffers, got %d", f[0])
+		}
+		reassembled = append(reassembled, f[5:]...)
+	}
+	if !bytes.Equal(reassembled, combined) {
+		t.Fatalf("stream bytes altered for non-encoded requests: got %d want %d", len(reassembled), len(combined))
+	}
+	if swaps != 1 {
+		t.Fatalf("expected GLX SwapBuffers to be detected (swaps=%d)", swaps)
+	}
+}

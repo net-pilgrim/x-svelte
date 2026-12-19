@@ -1,7 +1,7 @@
-import { OPCODES, RANDR_OPCODES, XINPUT_OPCODES, XINPUT_DEVICE_USE, XKB_OPCODES, RENDER_OPCODES } from '../protocol';
+import { OPCODES, RANDR_OPCODES, XINPUT_OPCODES, XINPUT_DEVICE_USE, XI2_EVENTS, XKB_OPCODES, RENDER_OPCODES, EVENT_MASKS, serializeFocusEvent } from '../protocol';
 import { BinaryWriter } from '../buffer';
 import { createHandler } from './types';
-import { KEYCODE_MAP } from '../keysyms';
+import { KEYCODE_MAP, MODIFIER_KEYCODES } from '../keysyms';
 
 export const handleQueryBestSize = createHandler(
   OPCODES.QueryBestSize,
@@ -34,6 +34,7 @@ const EXTENSIONS: Array<{ name: string; major: number; firstEvent: number; first
   { name: 'BIG-REQUESTS', major: OPCODES.BigRequests, firstEvent: 0, firstError: 0 },
   { name: 'XFIXES', major: OPCODES.XFixes, firstEvent: 90, firstError: 140 },
   { name: 'SYNC', major: OPCODES.Sync, firstEvent: 92, firstError: 134 },
+  { name: 'Generic Event Extension', major: OPCODES.GenericEventExtension, firstEvent: 0, firstError: 0 },
 ];
 
 export const handleListExtensions = createHandler(
@@ -730,18 +731,52 @@ export const handleXInput = createHandler(
         const winId = reader.readCard32();
         const numMasks = reader.readCard16();
         reader.skip(2);
-        let wantsRawMotion = false;
+        const win = server.windows?.get(winId);
+        let sawRawMotion = false;
         for (let i = 0; i < numMasks; i++) {
           if (reader.remaining() < 4) break;
-          const _deviceId = reader.readCard16();
+          const deviceId = reader.readCard16();
           const maskLen = reader.readCard16(); // in 4-byte units
           const maskBytes = reader.readBytes(Math.min(maskLen * 4, reader.remaining()));
-          // XI_RawMotion = event type 17 -> byte 2, bit 1 (0x02)
-          if (maskBytes.length > 2 && (maskBytes[2] & 0x02) !== 0) {
-            wantsRawMotion = true;
+          let bitmask = 0;
+          if (maskBytes.length > 0) bitmask |= maskBytes[0];
+          if (maskBytes.length > 1) bitmask |= maskBytes[1] << 8;
+          if (maskBytes.length > 2) bitmask |= maskBytes[2] << 16;
+          if (maskBytes.length > 3) bitmask |= maskBytes[3] << 24;
+
+          if ((bitmask & (1 << XI2_EVENTS.RawMotion)) !== 0) {
+            sawRawMotion = true;
+          }
+
+          if (win) {
+            if (!win.xi2EventMasks) win.xi2EventMasks = new Map();
+            let devMap = win.xi2EventMasks.get(client.id);
+            if (!devMap) {
+              devMap = new Map();
+              win.xi2EventMasks.set(client.id, devMap);
+            }
+            if (bitmask === 0) {
+              devMap.delete(deviceId);
+              if (devMap.size === 0) win.xi2EventMasks.delete(client.id);
+            } else {
+              devMap.set(deviceId, bitmask >>> 0);
+            }
           }
         }
-        if (wantsRawMotion) {
+        if (win && winId === server.rootWindowId) {
+          const devMap = win.xi2EventMasks?.get(client.id);
+          let hasRaw = false;
+          if (devMap) {
+            for (const m of devMap.values()) {
+              if ((m & (1 << XI2_EVENTS.RawMotion)) !== 0) {
+                hasRaw = true;
+                break;
+              }
+            }
+          }
+          if (hasRaw) server.xiRawMotionClients.add(client.id);
+          else server.xiRawMotionClients.delete(client.id);
+        } else if (sawRawMotion) {
           server.xiRawMotionClients.add(client.id);
         } else if (winId === server.rootWindowId) {
           server.xiRawMotionClients.delete(client.id);
@@ -750,13 +785,26 @@ export const handleXInput = createHandler(
       }
 
       case XINPUT_OPCODES.GetSelectedEvents: {
-        const w = new BinaryWriter(32, isLE);
+        const winId = reader.remaining() >= 4 ? reader.readCard32() : 0;
+        const win = server.windows?.get(winId);
+        const devMap = win?.xi2EventMasks?.get(client.id);
+        const entries = devMap ? Array.from(devMap.entries()).filter(([, m]) => m !== 0) : [];
+        const extraBytes = entries.length * 8; // each entry: deviceid(2) + mask_len(2) + mask(4)
+        const w = new BinaryWriter(32 + extraBytes, isLE);
         w.writeCard8(1);
         w.writeCard8(0);
         w.writeCard16(seq);
-        w.writeCard32(0); // length = 0
-        w.writeCard16(0); // num_masks = 0
+        w.writeCard32(extraBytes / 4);
+        w.writeCard16(entries.length);
         for (let i = 0; i < 22; i++) w.writeCard8(0);
+        for (const [deviceId, mask] of entries) {
+          w.writeCard16(deviceId);
+          w.writeCard16(1); // mask_len = 1 word (4 bytes)
+          w.writeCard8(mask & 0xff);
+          w.writeCard8((mask >>> 8) & 0xff);
+          w.writeCard8((mask >>> 16) & 0xff);
+          w.writeCard8((mask >>> 24) & 0xff);
+        }
         server.sendToClient(client.id, w.toUint8Array());
         return;
       }
@@ -781,29 +829,241 @@ export const handleXInput = createHandler(
       }
 
       case XINPUT_OPCODES.QueryPointer: {
+        const winId = reader.remaining() >= 4 ? reader.readCard32() : 0;
+        const win = server.windows?.get(winId);
+        const rootX = Math.round(server.rootPointerX);
+        const rootY = Math.round(server.rootPointerY);
+        let winX = rootX;
+        let winY = rootY;
+        let childId = 0;
+
+        if (win && server.windows) {
+          const origin = server.getWindowRootOrigin(win);
+          winX = rootX - origin.x;
+          winY = rootY - origin.y;
+
+          if (win.id === server.rootWindowId) {
+            const topWins = Array.from(server.windows.values()).filter(
+              (cw) => cw.isTopLevel && cw.mapped && cw.id !== server.rootWindowId
+            );
+            topWins.sort((a, b) => {
+              const aOR = a.overrideRedirect ? 1 : 0;
+              const bOR = b.overrideRedirect ? 1 : 0;
+              if (aOR !== bOR) return bOR - aOR;
+              return (b.zIndex || 0) - (a.zIndex || 0);
+            });
+            for (const tw of topWins) {
+              const bw = tw.borderWidth || 0;
+              if (
+                rootX >= tw.x &&
+                rootX < tw.x + tw.width + bw * 2 &&
+                rootY >= tw.y &&
+                rootY < tw.y + tw.height + bw * 2
+              ) {
+                childId = tw.id;
+                break;
+              }
+            }
+          } else {
+            for (let i = win.children.length - 1; i >= 0; i--) {
+              const cid = win.children[i];
+              const child = server.windows.get(cid);
+              if (child && child.mapped) {
+                const co = server.getWindowRootOrigin(child);
+                const bw = child.borderWidth || 0;
+                if (
+                  rootX >= co.x &&
+                  rootX < co.x + child.width + bw * 2 &&
+                  rootY >= co.y &&
+                  rootY < co.y + child.height + bw * 2
+                ) {
+                  childId = child.id;
+                  break;
+                }
+              }
+            }
+          }
+        } else if (!server.windows && winId === server.rootWindowId) {
+          childId = server.activeWindowId || 0;
+        }
+
+        const mods = server.getKeyboardModifierState ? server.getKeyboardModifierState() : 0;
+
         const w = new BinaryWriter(56, isLE);
         w.writeCard8(1); // Reply
         w.writeCard8(0);
         w.writeCard16(seq);
         w.writeCard32(6); // extra words = 6 ((56 - 32) / 4)
         w.writeCard32(server.rootWindowId);
-        w.writeCard32(server.activeWindowId || 0);
-        w.writeCard32(server.rootPointerX << 16); // FP1616
-        w.writeCard32(server.rootPointerY << 16); // FP1616
-        w.writeCard32(server.rootPointerX << 16); // FP1616
-        w.writeCard32(server.rootPointerY << 16); // FP1616
+        w.writeCard32(childId);
+        w.writeInt32(rootX << 16); // FP1616
+        w.writeInt32(rootY << 16); // FP1616
+        w.writeInt32(winX << 16); // FP1616
+        w.writeInt32(winY << 16); // FP1616
         w.writeCard8(1); // same_screen = 1
         w.writeCard8(0); // pad1
         w.writeCard16(0); // buttons_len = 0
-        w.writeCard32(0); // base_mods
+        w.writeCard32(mods & 0xed); // base_mods
         w.writeCard32(0); // latched_mods
-        w.writeCard32(0); // locked_mods
-        w.writeCard32(0); // effective_mods
+        w.writeCard32(mods & 0x12); // locked_mods
+        w.writeCard32(mods & 0xff); // effective_mods
         w.writeCard8(0); // base_group
         w.writeCard8(0); // latched_group
         w.writeCard8(0); // locked_group
         w.writeCard8(0); // effective_group
         server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case XINPUT_OPCODES.WarpPointer: {
+        // Void request
+        if (reader.remaining() >= 28) {
+          reader.skip(4); // src_win
+          const dstWinId = reader.readCard32();
+          reader.skip(12); // src_x, src_y, src_w, src_h
+          const dstX = reader.readInt32() >> 16;
+          const dstY = reader.readInt32() >> 16;
+          if (dstWinId === 0 || dstWinId === server.rootWindowId) {
+            server.rootPointerX = dstX;
+            server.rootPointerY = dstY;
+          } else {
+            const win = server.windows?.get(dstWinId);
+            if (win) {
+              const origin = server.getWindowRootOrigin(win);
+              server.rootPointerX = origin.x + dstX;
+              server.rootPointerY = origin.y + dstY;
+            }
+          }
+        }
+        return;
+      }
+
+      case XINPUT_OPCODES.SetFocus: {
+        // Void request
+        const wid = reader.remaining() >= 4 ? reader.readCard32() : 0;
+        const oldFocus = server.inputFocusWindowId ? server.windows?.get(server.inputFocusWindowId) : null;
+        if (wid === 0) {
+          if (oldFocus) {
+            if (server.sendFocusEvent) server.sendFocusEvent(oldFocus, false);
+            else if (oldFocus.eventMask & EVENT_MASKS.FocusChange) {
+              const oc = server.clients.get(oldFocus.clientId);
+              if (oc) server.sendToClient(oc.id, serializeFocusEvent(false, oc.sequenceNumber, oldFocus.id));
+            }
+          }
+          server.inputFocusWindowId = null;
+        } else if (wid === 1) {
+          if (server.activeWindowId) server.focusWindow(server.activeWindowId);
+        } else {
+          server.inputFocusWindowId = wid;
+          const newFocus = server.windows?.get(wid);
+          if (newFocus) {
+            const top = server.getTopLevelWindow(newFocus);
+            server.activeWindowId = top.id;
+          }
+          if (oldFocus && oldFocus.id !== wid) {
+            if (server.sendFocusEvent) server.sendFocusEvent(oldFocus, false);
+            else if (oldFocus.eventMask & EVENT_MASKS.FocusChange) {
+              const oc = server.clients.get(oldFocus.clientId);
+              if (oc) server.sendToClient(oc.id, serializeFocusEvent(false, oc.sequenceNumber, oldFocus.id));
+            }
+          }
+          if (newFocus) {
+            if (server.sendFocusEvent) server.sendFocusEvent(newFocus, true);
+            else if (newFocus.eventMask & EVENT_MASKS.FocusChange) {
+              const nc = server.clients.get(newFocus.clientId);
+              if (nc) server.sendToClient(nc.id, serializeFocusEvent(true, nc.sequenceNumber, wid));
+            }
+          }
+        }
+        return;
+      }
+
+      case XINPUT_OPCODES.GetFocus: {
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1);
+        w.writeCard8(0);
+        w.writeCard16(seq);
+        w.writeCard32(0);
+        w.writeCard32(server.inputFocusWindowId || server.activeWindowId || server.rootWindowId);
+        for (let i = 0; i < 20; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case XINPUT_OPCODES.GrabDevice: {
+        const grabWindowId = reader.remaining() >= 4 ? reader.readCard32() : 0;
+        const time = reader.remaining() >= 4 ? reader.readCard32() : 0;
+        if (reader.remaining() >= 4) reader.skip(4); // cursor
+        const deviceId = reader.remaining() >= 2 ? reader.readCard16() : 2;
+        const mode = reader.remaining() >= 1 ? reader.readCard8() : 1;
+        const pairedMode = reader.remaining() >= 1 ? reader.readCard8() : 1;
+        const ownerEvents = reader.remaining() >= 1 ? reader.readCard8() !== 0 : false;
+        if (reader.remaining() >= 1) reader.skip(1); // pad
+        const maskLen = reader.remaining() >= 2 ? reader.readCard16() : 0;
+        const maskBytes = reader.readBytes(Math.min(maskLen * 4, reader.remaining()));
+        let xiMask = 0;
+        if (maskBytes.length > 0) xiMask |= maskBytes[0];
+        if (maskBytes.length > 1) xiMask |= maskBytes[1] << 8;
+        if (maskBytes.length > 2) xiMask |= maskBytes[2] << 16;
+        if (maskBytes.length > 3) xiMask |= maskBytes[3] << 24;
+
+        const now = time === 0 ? ((typeof performance !== 'undefined' ? performance.now() : Date.now()) >>> 0) : time;
+        if (deviceId === 3) {
+          server.keyboardGrab = {
+            clientId: client.id,
+            grabWindowId,
+            ownerEvents,
+            pointerMode: pairedMode,
+            keyboardMode: mode,
+            time: now,
+            isXI2: true,
+            xiEventMask: xiMask >>> 0,
+          };
+        } else {
+          server.pointerGrab = {
+            clientId: client.id,
+            grabWindowId,
+            ownerEvents,
+            eventMask: 0,
+            pointerMode: mode,
+            keyboardMode: pairedMode,
+            time: now,
+            isXI2: true,
+            xiEventMask: xiMask >>> 0,
+          };
+        }
+
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); // Reply
+        w.writeCard8(0);
+        w.writeCard16(seq);
+        w.writeCard32(0);
+        w.writeCard8(0); // status = GrabSuccess
+        for (let i = 0; i < 23; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case XINPUT_OPCODES.UngrabDevice: {
+        // Void request
+        if (reader.remaining() >= 6) {
+          reader.skip(4); // time
+          const deviceId = reader.readCard16();
+          if (deviceId === 3) {
+            if (server.keyboardGrab?.clientId === client.id) server.keyboardGrab = null;
+          } else {
+            if (server.pointerGrab?.clientId === client.id) server.pointerGrab = null;
+          }
+        }
+        return;
+      }
+
+      case XINPUT_OPCODES.ChangeCursor:
+      case XINPUT_OPCODES.ChangeHierarchy:
+      case XINPUT_OPCODES.AllowEvents:
+      case XINPUT_OPCODES.ChangeProperty:
+      case XINPUT_OPCODES.DeleteProperty: {
+        // Void requests: must not send a reply
         return;
       }
 
@@ -852,14 +1112,7 @@ export const handleXInput = createHandler(
       }
 
       default: {
-        server.addLog(`XInput minor opcode ${minorOpcode} -> default empty reply`, 'x11');
-        const w = new BinaryWriter(32, isLE);
-        w.writeCard8(1); // Reply
-        w.writeCard8(minorOpcode);
-        w.writeCard16(seq);
-        w.writeCard32(0);
-        for (let i = 0; i < 24; i++) w.writeCard8(0);
-        server.sendToClient(client.id, w.toUint8Array());
+        server.addLog(`XInput unhandled minor opcode ${minorOpcode}`, 'x11');
         return;
       }
     }
@@ -876,6 +1129,7 @@ export const handleXKB = createHandler(
       case XKB_OPCODES.UseExtension: {
         const wantedMajor = reader.remaining() >= 2 ? reader.readCard16() : 1;
         const wantedMinor = reader.remaining() >= 2 ? reader.readCard16() : 0;
+        server.xkbEventClients?.add(client.id);
         const w = new BinaryWriter(32, isLE);
         w.writeCard8(1); // Reply
         w.writeCard8(1); // supported = 1 (BOOL)
@@ -889,7 +1143,10 @@ export const handleXKB = createHandler(
         return;
       }
 
-      case XKB_OPCODES.SelectEvents:
+      case XKB_OPCODES.SelectEvents: {
+        server.xkbEventClients?.add(client.id);
+        return;
+      }
       case XKB_OPCODES.Bell:
       case XKB_OPCODES.LatchLockState:
       case XKB_OPCODES.SetControls:
@@ -900,24 +1157,27 @@ export const handleXKB = createHandler(
 
       case XKB_OPCODES.GetState: {
         const devId = reader.remaining() >= 2 ? reader.readCard16() : 3;
+        const mods = (server.getKeyboardModifierState?.() ?? 0) & 0xff;
+        const lockedMods = (server.lockedModifiers ?? 0) & 0xff;
+        const baseMods = mods & ~lockedMods;
         const w = new BinaryWriter(32, isLE);
         w.writeCard8(1); // Reply
         w.writeCard8((devId & 0xff) || 3); // deviceID
         w.writeCard16(seq);
         w.writeCard32(0); // length = 0
-        w.writeCard8(0); // mods
-        w.writeCard8(0); // baseMods
+        w.writeCard8(mods); // mods
+        w.writeCard8(baseMods); // baseMods
         w.writeCard8(0); // latchedMods
-        w.writeCard8(0); // lockedMods
+        w.writeCard8(lockedMods); // lockedMods
         w.writeCard8(0); // group
         w.writeCard8(0); // lockedGroup
         w.writeCard16(0); // baseGroup (INT16)
         w.writeCard16(0); // latchedGroup (INT16)
-        w.writeCard8(0); // compatState
-        w.writeCard8(0); // grabMods
-        w.writeCard8(0); // compatGrabMods
-        w.writeCard8(0); // lookupMods
-        w.writeCard8(0); // compatLookupMods
+        w.writeCard8(mods); // compatState
+        w.writeCard8(mods); // grabMods
+        w.writeCard8(mods); // compatGrabMods
+        w.writeCard8(mods); // lookupMods
+        w.writeCard8(mods); // compatLookupMods
         w.writeCard8(0); // pad1
         w.writeCard16(server.pointerButtons & 0xffff); // ptrBtnState
         w.writeCard16(0); // pad2
@@ -972,11 +1232,38 @@ export const handleXKB = createHandler(
         const reqMask = full | partial;
         const wantTypes = reqMask === 0 || (reqMask & 0x01) !== 0;
         const wantSyms = reqMask === 0 || (reqMask & 0x02) !== 0;
-        const present = (wantTypes ? 0x01 : 0) | (wantSyms ? 0x02 : 0);
+        const wantModMap = reqMask === 0 || (reqMask & 0x40) !== 0;
+        const present = (wantTypes ? 0x01 : 0) | (wantSyms ? 0x02 : 0) | (wantModMap ? 0x40 : 0);
 
-        const typesBytes = wantTypes ? 64 : 0;
-        const symsBytes = wantSyms ? 248 * 16 : 0;
-        const totalBytes = 40 + typesBytes + symsBytes;
+        // Precompute key sym rows so width matches each key's type (ONE_LEVEL=1, TWO_LEVEL/ALPHABETIC/KEYPAD=2)
+        const symRows: Array<{ typeIdx: number; syms: number[] }> = [];
+        let totalSyms = 0;
+        if (wantSyms) {
+          for (let k = 8; k <= 255; k++) {
+            const def = KEYCODE_MAP.get(k);
+            const sym0 = def ? def.keysym : 0;
+            const hasShift = Boolean(def && def.shiftedKeysym !== undefined);
+            const isAlpha = sym0 >= 0x61 && sym0 <= 0x7a;
+            let typeIdx = 0; // ONE_LEVEL
+            if (def?.isKeypad && hasShift) typeIdx = 3; // KEYPAD
+            else if (isAlpha) typeIdx = 2; // ALPHABETIC
+            else if (hasShift) typeIdx = 1; // TWO_LEVEL
+            const syms = typeIdx === 0 ? [sym0] : [sym0, def!.shiftedKeysym ?? sym0];
+            symRows.push({ typeIdx, syms });
+            totalSyms += syms.length;
+          }
+        }
+
+        const modEntries = wantModMap
+          ? Array.from(MODIFIER_KEYCODES.entries()).sort((a, b) => a[0] - b[0])
+          : [];
+        const modMapRawBytes = modEntries.length * 2;
+        const modMapPad = (4 - (modMapRawBytes % 4)) % 4;
+        const modMapBytes = modMapRawBytes + modMapPad;
+
+        const typesBytes = wantTypes ? 72 : 0;
+        const symsBytes = wantSyms ? 248 * 8 + totalSyms * 4 : 0;
+        const totalBytes = 40 + typesBytes + symsBytes + modMapBytes;
         const length = (totalBytes - 32) / 4;
 
         const w = new BinaryWriter(totalBytes, isLE);
@@ -992,7 +1279,7 @@ export const handleXKB = createHandler(
         w.writeCard8(wantTypes ? 4 : 0); // nTypes
         w.writeCard8(4); // totalTypes
         w.writeCard8(wantSyms ? 8 : 0); // firstKeySym
-        w.writeCard16(wantSyms ? 496 : 0); // totalSyms
+        w.writeCard16(wantSyms ? totalSyms : 0); // totalSyms
         w.writeCard8(wantSyms ? 248 : 0); // nKeySyms
         w.writeCard8(0); // firstKeyAct
         w.writeCard16(0); // totalActs
@@ -1003,9 +1290,9 @@ export const handleXKB = createHandler(
         w.writeCard8(0); // firstKeyExplicit
         w.writeCard8(0); // nKeyExplicit
         w.writeCard8(0); // totalKeyExplicit
-        w.writeCard8(0); // firstModMapKey
-        w.writeCard8(0); // nModMapKeys
-        w.writeCard8(0); // totalModMapKeys
+        w.writeCard8(wantModMap ? 8 : 0); // firstModMapKey
+        w.writeCard8(wantModMap ? 248 : 0); // nModMapKeys
+        w.writeCard8(wantModMap ? modEntries.length : 0); // totalModMapKeys
         w.writeCard8(0); // firstVModMapKey
         w.writeCard8(0); // nVModMapKeys
         w.writeCard8(0); // totalVModMapKeys
@@ -1017,32 +1304,36 @@ export const handleXKB = createHandler(
           w.writeCard8(0); w.writeCard8(0); w.writeCard16(0); w.writeCard8(1); w.writeCard8(0); w.writeCard16(0); // 8 bytes
           // Type 1 (TWO_LEVEL)
           w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard8(2); w.writeCard8(1); w.writeCard16(0); // 8 bytes
-          w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard16(0); // entry (8 bytes)
+          w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard16(0); // Shift -> level 1 (8 bytes)
           // Type 2 (ALPHABETIC)
           w.writeCard8(3); w.writeCard8(3); w.writeCard16(0); w.writeCard8(2); w.writeCard8(2); w.writeCard16(0); // 8 bytes
-          w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard16(0); // entry1 (8 bytes)
-          w.writeCard8(1); w.writeCard8(2); w.writeCard8(1); w.writeCard8(2); w.writeCard16(0); w.writeCard16(0); // entry2 (8 bytes)
-          // Type 3 (KEYPAD)
-          w.writeCard8(0x11); w.writeCard8(0x11); w.writeCard16(0); w.writeCard8(2); w.writeCard8(1); w.writeCard16(0); // 8 bytes
-          w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard16(0); // entry (8 bytes)
+          w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard16(0); // Shift -> level 1 (8 bytes)
+          w.writeCard8(1); w.writeCard8(2); w.writeCard8(1); w.writeCard8(2); w.writeCard16(0); w.writeCard16(0); // Lock -> level 1 (8 bytes)
+          // Type 3 (KEYPAD: Shift | Mod2/NumLock)
+          w.writeCard8(0x11); w.writeCard8(0x11); w.writeCard16(0); w.writeCard8(2); w.writeCard8(2); w.writeCard16(0); // 8 bytes
+          w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard8(1); w.writeCard16(0); w.writeCard16(0); // Shift -> level 1 (8 bytes)
+          w.writeCard8(1); w.writeCard8(0x10); w.writeCard8(1); w.writeCard8(0x10); w.writeCard16(0); w.writeCard16(0); // Mod2 -> level 1 (8 bytes)
         }
 
         if (wantSyms) {
-          for (let k = 8; k <= 255; k++) {
-            const def = KEYCODE_MAP.get(k);
-            const sym0 = def ? def.keysym : 0;
-            const sym1 = def ? (def.shiftedKeysym || def.keysym) : 0;
-            const isAlpha = sym0 >= 0x61 && sym0 <= 0x7a;
-            const typeIdx = isAlpha ? 2 : 1;
+          for (const row of symRows) {
             // xkbSymMapWireDesc (8 bytes)
-            w.writeCard8(typeIdx); w.writeCard8(0); w.writeCard8(0); w.writeCard8(0);
-            w.writeCard8(1); // groupInfo
-            w.writeCard8(2); // width
-            w.writeCard16(2); // nSyms
-            // 2 keysyms (8 bytes)
-            w.writeCard32(sym0);
-            w.writeCard32(sym1);
+            w.writeCard8(row.typeIdx); w.writeCard8(0); w.writeCard8(0); w.writeCard8(0);
+            w.writeCard8(1); // groupInfo (1 group)
+            w.writeCard8(row.syms.length); // width
+            w.writeCard16(row.syms.length); // nSyms
+            for (const sym of row.syms) {
+              w.writeCard32(sym);
+            }
           }
+        }
+
+        if (wantModMap) {
+          for (const [kc, mods] of modEntries) {
+            w.writeCard8(kc);
+            w.writeCard8(mods);
+          }
+          for (let i = 0; i < modMapPad; i++) w.writeCard8(0);
         }
 
         server.sendToClient(client.id, w.toUint8Array());
@@ -1392,10 +1683,32 @@ export const handleSync = createHandler(
   }
 );
 
+export const handleGenericEventExtension = createHandler(
+  OPCODES.GenericEventExtension,
+  'GenericEventExtension',
+  (server, { client, dataByte, reader, seq, isLE }) => {
+    if (dataByte === 0) {
+      // GEQueryVersion
+      const reqMajor = reader.remaining() >= 2 ? reader.readCard16() : 1;
+      const reqMinor = reader.remaining() >= 2 ? reader.readCard16() : 0;
+      const w = new BinaryWriter(32, isLE);
+      w.writeCard8(1);
+      w.writeCard8(0);
+      w.writeCard16(seq);
+      w.writeCard32(0);
+      w.writeCard16(Math.min(reqMajor, 1));
+      w.writeCard16(reqMajor >= 1 ? Math.min(reqMinor, 0) : 0);
+      for (let i = 0; i < 20; i++) w.writeCard8(0);
+      server.sendToClient(client.id, w.toUint8Array());
+    }
+  }
+);
+
 export const extensionHandlers = [
   handleQueryBestSize,
   handleListExtensions,
   handleQueryExtension,
+  handleGenericEventExtension,
   handleRandR,
   handleShape,
   handleXInput,

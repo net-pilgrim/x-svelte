@@ -8,7 +8,7 @@ import {
   serializeCrossingEvent,
   serializeFocusEvent,
 } from '../protocol';
-import { KEYCODE_MAP } from '../keysyms';
+import { KEYCODE_MAP, MODIFIER_MAP_ROWS } from '../keysyms';
 import { BinaryWriter } from '../buffer';
 import { createHandler } from './types';
 
@@ -338,10 +338,13 @@ export const handleSetInputFocus = createHandler(
           // None
           if (server.inputFocusWindowId) {
             const old = server.windows.get(server.inputFocusWindowId);
-            if (old && (old.eventMask & EVENT_MASKS.FocusChange)) {
-              const oldClient = server.clients.get(old.clientId);
-              if (oldClient) {
-                server.sendToClient(oldClient.id, serializeFocusEvent(false, oldClient.sequenceNumber, old.id));
+            if (old) {
+              if (server.sendFocusEvent) server.sendFocusEvent(old, false);
+              else if (old.eventMask & EVENT_MASKS.FocusChange) {
+                const oldClient = server.clients.get(old.clientId);
+                if (oldClient) {
+                  server.sendToClient(oldClient.id, serializeFocusEvent(false, oldClient.sequenceNumber, old.id));
+                }
               }
             }
             server.inputFocusWindowId = null;
@@ -359,14 +362,23 @@ export const handleSetInputFocus = createHandler(
             const top = server.getTopLevelWindow(newFocus);
             server.activeWindowId = top.id;
           }
-          if (oldFocus && oldFocus.id !== wid && (oldFocus.eventMask & EVENT_MASKS.FocusChange)) {
-            const oldClient = server.clients.get(oldFocus.clientId);
-            if (oldClient) {
-              server.sendToClient(oldClient.id, serializeFocusEvent(false, oldClient.sequenceNumber, oldFocus.id));
+          if (oldFocus && oldFocus.id !== wid) {
+            if (server.sendFocusEvent) server.sendFocusEvent(oldFocus, false);
+            else if (oldFocus.eventMask & EVENT_MASKS.FocusChange) {
+              const oldClient = server.clients.get(oldFocus.clientId);
+              if (oldClient) {
+                server.sendToClient(oldClient.id, serializeFocusEvent(false, oldClient.sequenceNumber, oldFocus.id));
+              }
             }
           }
-          if (newFocus && (newFocus.eventMask & EVENT_MASKS.FocusChange)) {
-            server.sendToClient(client.id, serializeFocusEvent(true, seq, wid));
+          if (newFocus) {
+            if (server.sendFocusEvent) server.sendFocusEvent(newFocus, true);
+            else if (newFocus.eventMask & EVENT_MASKS.FocusChange) {
+              const newClient = server.clients.get(newFocus.clientId);
+              if (newClient) {
+                server.sendToClient(newClient.id, serializeFocusEvent(true, newClient.sequenceNumber, wid));
+              }
+            }
           }
         }
   }
@@ -376,12 +388,20 @@ export const handleQueryKeymap = createHandler(
   OPCODES.QueryKeymap,
   'QueryKeymap',
   (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
+        const keyVec = new Uint8Array(32);
+        if (server.pressedKeycodes) {
+          for (const kc of server.pressedKeycodes) {
+            if (kc >= 0 && kc < 256) {
+              keyVec[kc >> 3] |= 1 << (kc & 7);
+            }
+          }
+        }
         const w = new BinaryWriter(40, isLE);
         w.writeCard8(1); // Reply
         w.writeCard8(0);
         w.writeCard16(seq);
         w.writeCard32(2); // Extra words = 2 (for 32-byte key vector)
-        for (let i = 0; i < 32; i++) w.writeCard8(0);
+        w.writeBytes(keyVec);
         server.sendToClient(client.id, w.toUint8Array());
   }
 );
@@ -423,24 +443,20 @@ export const handleGetModifierMapping = createHandler(
   OPCODES.GetModifierMapping,
   'GetModifierMapping',
   (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-        // 8 modifiers * 1 keycode each = 8 bytes
-        const extraWords = 2;
-        const w = new BinaryWriter(40, isLE);
+        // 8 modifiers * 2 keycodes each = 16 bytes (4 extra words)
+        const keycodesPerMod = 2;
+        const extraWords = (8 * keycodesPerMod) / 4;
+        const w = new BinaryWriter(32 + 8 * keycodesPerMod, isLE);
         w.writeCard8(1);
-        w.writeCard8(1); // Keycodes per modifier
+        w.writeCard8(keycodesPerMod);
         w.writeCard16(seq);
         w.writeCard32(extraWords);
         for (let i = 0; i < 24; i++) w.writeCard8(0);
 
-        // 8 modifiers: Shift, Lock, Control, Mod1, Mod2, Mod3, Mod4, Mod5
-        w.writeCard8(50); // Shift_L
-        w.writeCard8(66); // Caps_Lock
-        w.writeCard8(37); // Control_L
-        w.writeCard8(64); // Alt_L
-        w.writeCard8(0);
-        w.writeCard8(0);
-        w.writeCard8(0);
-        w.writeCard8(0);
+        for (const [kc0, kc1] of MODIFIER_MAP_ROWS) {
+          w.writeCard8(kc0);
+          w.writeCard8(kc1);
+        }
         server.sendToClient(client.id, w.toUint8Array());
   }
 );

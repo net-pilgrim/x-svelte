@@ -1,4 +1,8 @@
 import assert from 'assert';
+import fs from 'fs';
+import path from 'path';
+import { createRequire } from 'module';
+const { decompress: zstdDecompress } = createRequire(path.resolve(process.cwd(), 'package.json'))('fzstd');
 import {
   OPCODES,
   EVENTS,
@@ -18,14 +22,18 @@ import {
   serializeRRScreenChangeNotify,
   XINPUT_OPCODES,
   XINPUT_DEVICE_USE,
+  XI2_EVENTS,
+  serializeXIDeviceEvent,
+  serializeXICrossingEvent,
   XKB_OPCODES,
+  serializeXkbMapNotify,
   GLX_OPCODES,
   RENDER_OPCODES,
 } from '../client/src/x11/protocol.ts';
 import { handleRender, exportRenderState, importRenderState } from '../client/src/x11/handlers/render.ts';
 import { AtomTable } from '../client/src/x11/atoms.ts';
 import { BinaryReader, BinaryWriter } from '../client/src/x11/buffer.ts';
-import { domEventToKeycode, KEYCODE_MAP, KEYSYMS } from '../client/src/x11/keysyms.ts';
+import { domEventToKeycode, resolveDomKeyEvent, resolveUnicodeChar, setKeyboardLayout, getKeyboardLayout, KEYCODE_MAP, KEYSYMS, MODIFIER_KEYCODES } from '../client/src/x11/keysyms.ts';
 import { createDefaultOpcodeRegistry, parseX11FontSpec } from '../client/src/x11/handlers/index.ts';
 import { TITLEBAR_HEIGHT } from '../client/src/x11/constants.ts';
 
@@ -463,7 +471,7 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
     const rep = sentPackets[0];
     assert.strictEqual(rep.length % 4, 0, 'ListExtensions reply must be 4-byte aligned');
     assert.strictEqual(rep[0], 1, 'Reply type must be 1');
-    assert.strictEqual(rep[1], 9, 'Must report 9 extensions (SHAPE, RANDR, XInputExtension, XKEYBOARD, GLX, RENDER, BIG-REQUESTS, XFIXES, SYNC)');
+    assert.strictEqual(rep[1], 10, 'Must report 10 extensions (SHAPE, RANDR, XInputExtension, XKEYBOARD, GLX, RENDER, BIG-REQUESTS, XFIXES, SYNC, Generic Event Extension)');
     const r = new BinaryReader(rep, 32, true);
     const len1 = r.readCard8();
     const name1 = r.readString(len1);
@@ -1169,8 +1177,10 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
     assert.strictEqual(r.readCard16(), 0x02, 'ptrBtnState must reflect pointerButtons');
   }
 
-  // D. XkbGetControls (Minor 7)
+  // D. XkbGetControls (Minor 6)
   {
+    assert.strictEqual(XKB_OPCODES.GetControls, 6, 'X_kbGetControls minor opcode must be 6');
+    assert.strictEqual(XKB_OPCODES.SetControls, 7, 'X_kbSetControls minor opcode must be 7');
     sentPackets = [];
     const w = new BinaryWriter(8, true);
     w.writeCard8(OPCODES.XKB);
@@ -1223,14 +1233,19 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
 
     assert.strictEqual(sentPackets.length, 1);
     const rep = sentPackets[0];
-    assert.strictEqual(rep.length, 4072, 'XkbGetMap reply must be exactly 4072 bytes');
+    assert.strictEqual(rep.length % 4, 0, 'XkbGetMap reply must be 4-byte aligned');
     const r = new BinaryReader(rep, 0, true);
     r.skip(4); // type, devId, seq
-    assert.strictEqual(r.readCard32(), 1010, 'extra words must be 1010');
+    const extraWords = r.readCard32();
+    assert.strictEqual(rep.length, 32 + extraWords * 4, 'XkbGetMap length header must match reply size');
     r.skip(2); // pad1
     assert.strictEqual(r.readCard8(), 8, 'minKeyCode must be 8');
     assert.strictEqual(r.readCard8(), 255, 'maxKeyCode must be 255');
-    assert.strictEqual(r.readCard16(), 3, 'present must be 3');
+    assert.strictEqual(r.readCard16(), 0x43, 'present must include KeyTypes (0x01) | KeySyms (0x02) | ModifierMap (0x40)');
+    r.skip(17); // firstType..totalKeyExplicit (bytes 14..30)
+    assert.strictEqual(r.readCard8(), 8, 'firstModMapKey must be 8');
+    assert.strictEqual(r.readCard8(), 248, 'nModMapKeys must be 248');
+    assert.strictEqual(r.readCard8(), MODIFIER_KEYCODES.size, 'totalModMapKeys must match MODIFIER_KEYCODES count');
   }
 
   console.log('✔ XKB 1.0 Handshake & State Protocol verified');
@@ -1842,6 +1857,471 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
   assert.ok(rendererStr.includes('WebGL2'), `GL_RENDERER must report WebGL2, got "${rendererStr}"`);
 
   console.log('✔ Hybrid Indirect WebGL2 GLX & Direct llvmpipe fallback verified');
+}
+
+// 21. Keyboard Completeness, Layout Resolution, Modifiers, QueryKeymap & SetInputFocus
+{
+  const registry = createDefaultOpcodeRegistry();
+
+  // Numpad, Super/Meta, ISO backslash, PrintScreen, Pause, ContextMenu
+  assert.strictEqual(domEventToKeycode({ code: 'Numpad7', key: '7' } as any), 79, 'Numpad7 -> 79');
+  assert.strictEqual(domEventToKeycode({ code: 'NumpadAdd', key: '+' } as any), 86, 'NumpadAdd -> 86');
+  assert.strictEqual(domEventToKeycode({ code: 'NumLock', key: 'NumLock' } as any), 77, 'NumLock -> 77');
+  assert.strictEqual(domEventToKeycode({ code: 'MetaLeft', key: 'Meta' } as any), 133, 'MetaLeft -> 133');
+  assert.strictEqual(domEventToKeycode({ code: 'MetaRight', key: 'Meta' } as any), 134, 'MetaRight -> 134');
+  assert.strictEqual(domEventToKeycode({ code: 'IntlBackslash', key: '<' } as any), 59, 'ASCII "<" resolves via layout char lookup');
+  assert.strictEqual(domEventToKeycode({ code: 'PrintScreen', key: 'PrintScreen' } as any), 107, 'PrintScreen -> 107');
+  assert.strictEqual(domEventToKeycode({ code: 'Pause', key: 'Pause' } as any), 127, 'Pause -> 127');
+  assert.strictEqual(domEventToKeycode({ code: 'ContextMenu', key: 'ContextMenu' } as any), 135, 'ContextMenu -> 135');
+
+  // Non-US keyboard layout mapping (QWERTZ Y on physical KeyZ, Shift+7 -> '/' unshifted, Ctrl+Z by e.key)
+  const qwertzY = resolveDomKeyEvent({ code: 'KeyZ', key: 'y', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false } as any);
+  assert.strictEqual(qwertzY.code, 29, 'QWERTZ "y" on KeyZ must resolve to KeyY (29)');
+  assert.strictEqual(qwertzY.shiftOverride, false);
+
+  const germanSlash = resolveDomKeyEvent({ code: 'Digit7', key: '/', shiftKey: true, ctrlKey: false, altKey: false, metaKey: false } as any);
+  assert.strictEqual(germanSlash.code, 61, 'German Shift+7 "/" must resolve to Slash (61)');
+  assert.strictEqual(germanSlash.shiftOverride, false, 'Slash must clear ShiftMask so X11 does not emit "?"');
+
+  const qwertzCtrlZ = resolveDomKeyEvent({ code: 'KeyY', key: 'z', shiftKey: false, ctrlKey: true, altKey: false, metaKey: false } as any);
+  assert.strictEqual(qwertzCtrlZ.code, 52, 'QWERTZ Ctrl+Z on physical KeyY must resolve to KeyZ (52)');
+
+  // Dynamic Unicode keysym binding for non-ASCII characters
+  const eAcute = resolveDomKeyEvent({ code: 'Digit2', key: 'é', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false } as any);
+  assert.ok(eAcute.code >= 200 && eAcute.code <= 250, 'Non-ASCII char must bind in dynamic keycode range');
+  assert.strictEqual(KEYCODE_MAP.get(eAcute.code)?.keysym, 0x00e9, 'Latin-1 "é" must map to keysym 0x00e9');
+
+  const euro = resolveDomKeyEvent({ code: 'KeyE', key: '€', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false } as any);
+  assert.strictEqual(KEYCODE_MAP.get(euro.code)?.keysym, 0x010020ac, 'Euro "€" must map to Unicode keysym 0x010020ac');
+
+  // GetModifierMapping returns 2 keycodes per modifier including right-side modifiers, NumLock, Super
+  const modHandler = registry.get(OPCODES.GetModifierMapping)!;
+  const sent: Array<{ cid: number; data: Uint8Array }> = [];
+  const baseMock: any = {
+    sendToClient: (cid: number, data: Uint8Array) => sent.push({ cid, data }),
+    pressedKeycodes: new Set([38, 50]), // KeyA (38) + Shift_L (50)
+    lockedModifiers: 0x02, // CapsLock
+    pointerButtons: 0,
+    getKeyboardModifierState: () => 0x03, // Shift | Lock
+    clients: new Map([
+      [1, { id: 1, sequenceNumber: 10 }],
+      [2, { id: 2, sequenceNumber: 42 }],
+    ]),
+    windows: new Map([
+      [0x2000, { id: 0x2000, clientId: 2, parentId: 1, isTopLevel: true, eventMask: 1 << 21 /* FocusChange */ }],
+    ]),
+    inputFocusWindowId: null,
+    activeWindowId: null,
+    getTopLevelWindow: (w: any) => w,
+    addLog: () => {},
+  };
+
+  modHandler.execute(baseMock, {
+    client: { id: 1, sequenceNumber: 10 } as any,
+    opcode: OPCODES.GetModifierMapping,
+    dataByte: 0,
+    reader: new BinaryReader(new Uint8Array(4), 4, true),
+    seq: 10,
+    payload: new Uint8Array(4),
+    isLE: true,
+  });
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(sent[0].data[1], 2, 'GetModifierMapping must report 2 keycodes per modifier');
+  assert.strictEqual(sent[0].data.length, 48, 'GetModifierMapping reply must be 48 bytes');
+  assert.strictEqual(sent[0].data[32], 50, 'Shift_L');
+  assert.strictEqual(sent[0].data[33], 62, 'Shift_R');
+  assert.strictEqual(sent[0].data[36], 37, 'Control_L');
+  assert.strictEqual(sent[0].data[37], 105, 'Control_R');
+  assert.strictEqual(sent[0].data[38], 64, 'Alt_L');
+  assert.strictEqual(sent[0].data[39], 108, 'Alt_R');
+  assert.strictEqual(sent[0].data[40], 77, 'Num_Lock');
+  assert.strictEqual(sent[0].data[44], 133, 'Super_L');
+  assert.strictEqual(sent[0].data[45], 134, 'Super_R');
+
+  // QueryKeymap reflects pressedKeycodes bit vector
+  sent.length = 0;
+  registry.get(OPCODES.QueryKeymap)!.execute(baseMock, {
+    client: { id: 1, sequenceNumber: 11 } as any,
+    opcode: OPCODES.QueryKeymap,
+    dataByte: 0,
+    reader: new BinaryReader(new Uint8Array(4), 4, true),
+    seq: 11,
+    payload: new Uint8Array(4),
+    isLE: true,
+  });
+  assert.strictEqual((sent[0].data[8 + (38 >> 3)] & (1 << (38 & 7))) !== 0, true, 'KeyA bit must be set in QueryKeymap');
+  assert.strictEqual((sent[0].data[8 + (50 >> 3)] & (1 << (50 & 7))) !== 0, true, 'Shift_L bit must be set in QueryKeymap');
+  assert.strictEqual((sent[0].data[8 + (39 >> 3)] & (1 << (39 & 7))) !== 0, false, 'Unpressed KeyS bit must be 0');
+
+  // XkbGetState reflects live mods & lockedMods
+  sent.length = 0;
+  registry.get(OPCODES.XKB)!.execute(baseMock, {
+    client: { id: 1, sequenceNumber: 12 } as any,
+    opcode: OPCODES.XKB,
+    dataByte: XKB_OPCODES.GetState,
+    reader: new BinaryReader(new Uint8Array([3, 0]), 0, true),
+    seq: 12,
+    payload: new Uint8Array(8),
+    isLE: true,
+  });
+  assert.strictEqual(sent[0].data[8], 0x03, 'XkbGetState mods must be Shift|Lock (0x03)');
+  assert.strictEqual(sent[0].data[9], 0x01, 'XkbGetState baseMods must be Shift (0x01)');
+  assert.strictEqual(sent[0].data[11], 0x02, 'XkbGetState lockedMods must be Lock (0x02)');
+
+  // SetInputFocus by client #1 on client #2's window must send FocusIn to client #2 with client #2's seq
+  sent.length = 0;
+  const focusReq = new BinaryWriter(12, true);
+  focusReq.writeCard32(0x2000); // focus window owned by client #2
+  focusReq.writeCard32(0); // CurrentTime
+  registry.get(OPCODES.SetInputFocus)!.execute(baseMock, {
+    client: { id: 1, sequenceNumber: 13 } as any,
+    opcode: OPCODES.SetInputFocus,
+    dataByte: 1,
+    reader: new BinaryReader(focusReq.toUint8Array(), 0, true),
+    seq: 13,
+    payload: focusReq.toUint8Array(),
+    isLE: true,
+  });
+  assert.strictEqual(sent.length, 1, 'SetInputFocus must send FocusIn');
+  assert.strictEqual(sent[0].cid, 2, 'FocusIn must be delivered to window owner (client #2), not caller (#1)');
+  assert.strictEqual(sent[0].data[0], 9, 'Event must be FocusIn (9)');
+  assert.strictEqual(new DataView(sent[0].data.buffer).getUint16(2, true), 42, 'FocusIn seq must be client #2 seq');
+
+  console.log('✔ Keyboard completeness, layout mapping, modifiers, QueryKeymap, XKB & SetInputFocus verified');
+}
+
+// Test XI2 GenericEvent serializers, XGE, SelectEvents/GetSelectedEvents, GrabDevice/UngrabDevice, Focus & Void Ops
+{
+  // 1. Wire format of xXIDeviceEvent (84 bytes)
+  const devEv = serializeXIDeviceEvent(
+    XI2_EVENTS.ButtonPress,
+    2,
+    77,
+    12345,
+    1, // Button 1
+    1,
+    0x2000,
+    0,
+    300,
+    200,
+    50,
+    40,
+    0x103 // Shift (0x01) + CapsLock (0x02) + Button1 (0x100)
+  );
+  assert.strictEqual(devEv.length, 84, 'xXIDeviceEvent with 1 button word must be 84 bytes');
+  const rDev = new BinaryReader(devEv, 0, true);
+  assert.strictEqual(rDev.readCard8(), 35, 'GenericEvent type = 35');
+  assert.strictEqual(rDev.readCard8(), OPCODES.XInput, 'extension = XInput');
+  assert.strictEqual(rDev.readCard16(), 77, 'seq = 77');
+  assert.strictEqual(rDev.readCard32(), 13, 'extra words = 13');
+  assert.strictEqual(rDev.readCard16(), XI2_EVENTS.ButtonPress, 'evtype = XI_ButtonPress');
+  assert.strictEqual(rDev.readCard16(), 2, 'deviceid = 2');
+  assert.strictEqual(rDev.readCard32(), 12345, 'time');
+  assert.strictEqual(rDev.readCard32(), 1, 'detail = button 1');
+  assert.strictEqual(rDev.readCard32(), 1, 'root');
+  assert.strictEqual(rDev.readCard32(), 0x2000, 'event window');
+  assert.strictEqual(rDev.readCard32(), 0, 'child');
+  assert.strictEqual(rDev.readInt32(), 300 << 16, 'root_x FP1616');
+  assert.strictEqual(rDev.readInt32(), 200 << 16, 'root_y FP1616');
+  assert.strictEqual(rDev.readInt32(), 50 << 16, 'event_x FP1616');
+  assert.strictEqual(rDev.readInt32(), 40 << 16, 'event_y FP1616');
+  assert.strictEqual(rDev.readCard16(), 1, 'buttons_len = 1');
+  assert.strictEqual(rDev.readCard16(), 0, 'valuators_len = 0');
+  assert.strictEqual(rDev.readCard16(), 2, 'sourceid = 2');
+  rDev.skip(6); // pad0 + flags
+  assert.strictEqual(rDev.readCard32(), 0x01, 'mods.base = Shift');
+  assert.strictEqual(rDev.readCard32(), 0x00, 'mods.latched = 0');
+  assert.strictEqual(rDev.readCard32(), 0x02, 'mods.locked = Lock');
+  assert.strictEqual(rDev.readCard32(), 0x03, 'mods.effective = 0x03');
+  rDev.skip(4); // group
+  assert.strictEqual(rDev.readCard8(), 1 << 1, 'XI2 button 1 bit must be bit 1 (0x02)');
+
+  // 2. Wire format of xXIEnterEvent / xXIFocusInEvent (76 bytes)
+  const crossEv = serializeXICrossingEvent(
+    XI2_EVENTS.Enter,
+    2,
+    88,
+    12346,
+    1,
+    0x2000,
+    0,
+    100,
+    120,
+    10,
+    20,
+    0x200, // Button2
+    0,
+    3,
+    true
+  );
+  assert.strictEqual(crossEv.length, 76, 'xXIEnterEvent with 1 button word must be 76 bytes');
+  const rCross = new BinaryReader(crossEv, 0, true);
+  assert.strictEqual(rCross.readCard8(), 35);
+  assert.strictEqual(rCross.readCard8(), OPCODES.XInput);
+  assert.strictEqual(rCross.readCard16(), 88);
+  assert.strictEqual(rCross.readCard32(), 11, 'extra words = 11');
+  assert.strictEqual(rCross.readCard16(), XI2_EVENTS.Enter);
+  assert.strictEqual(rCross.readCard16(), 2);
+  rCross.skip(4); // time
+  assert.strictEqual(rCross.readCard16(), 2, 'sourceid');
+  assert.strictEqual(rCross.readCard8(), 0, 'mode');
+  assert.strictEqual(rCross.readCard8(), 3, 'detail');
+  rCross.skip(28); // root, event, child, root_x, root_y, event_x, event_y
+  assert.strictEqual(rCross.readCard8(), 1, 'same_screen');
+  assert.strictEqual(rCross.readCard8(), 1, 'focus');
+  assert.strictEqual(rCross.readCard16(), 1, 'buttons_len');
+  rCross.skip(20); // mods + group
+  assert.strictEqual(rCross.readCard8(), 1 << 2, 'XI2 button 2 bit must be bit 2 (0x04)');
+
+  // 3. XGE QueryVersion + XISelectEvents / XIGetSelectedEvents + XIGrabDevice / XIUngrabDevice + Void ops
+  const registry = createDefaultOpcodeRegistry();
+  const xiHandler = registry.get(OPCODES.XInput)!;
+  const xgeHandler = registry.get(OPCODES.GenericEventExtension)!;
+  assert.ok(xgeHandler, 'GenericEventExtension handler must be registered');
+
+  const sent: Uint8Array[] = [];
+  const win: any = { id: 0x3000, clientId: 5, parentId: 1, children: [], x: 100, y: 50, width: 400, height: 300, eventMask: 0, allEventMasks: 0, clientEventMasks: new Map(), isTopLevel: true, mapped: true };
+  const mockServer: any = {
+    rootWindowId: 1,
+    rootPointerX: 150,
+    rootPointerY: 90,
+    activeWindowId: 0x3000,
+    inputFocusWindowId: 0x3000,
+    pointerGrab: null,
+    keyboardGrab: null,
+    windows: new Map([[0x3000, win]]),
+    clients: new Map([[5, { id: 5, sequenceNumber: 9, byteOrder: 'little' }]]),
+    xiRawMotionClients: new Set<number>(),
+    getWindowRootOrigin: (w: any) => ({ x: w.x, y: w.y }),
+    getTopLevelWindow: (w: any) => w,
+    focusWindow: () => {},
+    addLog: () => {},
+    sendToClient: (_cid: number, data: Uint8Array) => sent.push(data),
+  };
+
+  // XGE GEQueryVersion
+  const wGe = new BinaryWriter(8, true);
+  wGe.writeCard16(1);
+  wGe.writeCard16(0);
+  xgeHandler.execute(mockServer, {
+    client: { id: 5, sequenceNumber: 1 } as any,
+    opcode: OPCODES.GenericEventExtension,
+    dataByte: 0,
+    reader: new BinaryReader(wGe.toUint8Array(), 0, true),
+    seq: 1,
+    payload: wGe.toUint8Array(),
+    isLE: true,
+  });
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(new DataView(sent[0].buffer).getUint16(8, true), 1, 'XGE major = 1');
+
+  // XISelectEvents: ButtonPress(4) | ButtonRelease(5) | Motion(6) on MasterPointer(2)
+  sent.length = 0;
+  const wantMask = (1 << XI2_EVENTS.ButtonPress) | (1 << XI2_EVENTS.ButtonRelease) | (1 << XI2_EVENTS.Motion);
+  const wSel = new BinaryWriter(16, true);
+  wSel.writeCard32(0x3000);
+  wSel.writeCard16(1); // num_masks
+  wSel.writeCard16(0);
+  wSel.writeCard16(2); // MasterPointer
+  wSel.writeCard16(1); // mask_len = 1 word
+  wSel.writeCard8(wantMask & 0xff);
+  wSel.writeCard8((wantMask >>> 8) & 0xff);
+  wSel.writeCard8(0);
+  wSel.writeCard8(0);
+  xiHandler.execute(mockServer, {
+    client: { id: 5, sequenceNumber: 2 } as any,
+    opcode: OPCODES.XInput,
+    dataByte: XINPUT_OPCODES.SelectEvents,
+    reader: new BinaryReader(wSel.toUint8Array(), 0, true),
+    seq: 2,
+    payload: wSel.toUint8Array(),
+    isLE: true,
+  });
+  assert.strictEqual(sent.length, 0, 'XISelectEvents is void');
+  assert.strictEqual(win.xi2EventMasks?.get(5)?.get(2), wantMask, 'XI2 mask must be stored per window/client/device');
+
+  // XIGetSelectedEvents returns stored mask
+  const wGetSel = new BinaryWriter(4, true);
+  wGetSel.writeCard32(0x3000);
+  xiHandler.execute(mockServer, {
+    client: { id: 5, sequenceNumber: 3 } as any,
+    opcode: OPCODES.XInput,
+    dataByte: XINPUT_OPCODES.GetSelectedEvents,
+    reader: new BinaryReader(wGetSel.toUint8Array(), 0, true),
+    seq: 3,
+    payload: wGetSel.toUint8Array(),
+    isLE: true,
+  });
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(new DataView(sent[0].buffer).getUint16(8, true), 1, 'num_masks = 1');
+  assert.strictEqual(new DataView(sent[0].buffer).getUint16(32, true), 2, 'deviceid = 2');
+  assert.strictEqual(sent[0][36], wantMask & 0xff, 'stored mask byte 0 matches');
+
+  // XIGrabDevice (pointer) -> sets XI2 pointerGrab and replies GrabSuccess; XIUngrabDevice -> clears it with NO reply
+  sent.length = 0;
+  const wGrab = new BinaryWriter(24, true);
+  wGrab.writeCard32(0x3000); // window
+  wGrab.writeCard32(0); // time
+  wGrab.writeCard32(0); // cursor
+  wGrab.writeCard16(2); // MasterPointer
+  wGrab.writeCard8(1); // mode
+  wGrab.writeCard8(1); // paired_device_mode
+  wGrab.writeCard8(1); // owner_events
+  wGrab.writeCard8(0); // pad
+  wGrab.writeCard16(1); // mask_len
+  wGrab.writeCard8(wantMask & 0xff);
+  wGrab.writeCard8(0);
+  wGrab.writeCard8(0);
+  wGrab.writeCard8(0);
+  xiHandler.execute(mockServer, {
+    client: { id: 5, sequenceNumber: 4 } as any,
+    opcode: OPCODES.XInput,
+    dataByte: XINPUT_OPCODES.GrabDevice,
+    reader: new BinaryReader(wGrab.toUint8Array(), 0, true),
+    seq: 4,
+    payload: wGrab.toUint8Array(),
+    isLE: true,
+  });
+  assert.strictEqual(sent.length, 1, 'XIGrabDevice must reply');
+  assert.strictEqual(sent[0][8], 0, 'XIGrabDevice status = GrabSuccess');
+  assert.strictEqual(mockServer.pointerGrab?.isXI2, true);
+  assert.strictEqual(mockServer.pointerGrab?.xiEventMask, wantMask);
+
+  sent.length = 0;
+  const wUngrab = new BinaryWriter(8, true);
+  wUngrab.writeCard32(0); // time
+  wUngrab.writeCard16(2); // MasterPointer
+  wUngrab.writeCard16(0);
+  xiHandler.execute(mockServer, {
+    client: { id: 5, sequenceNumber: 5 } as any,
+    opcode: OPCODES.XInput,
+    dataByte: XINPUT_OPCODES.UngrabDevice,
+    reader: new BinaryReader(wUngrab.toUint8Array(), 0, true),
+    seq: 5,
+    payload: wUngrab.toUint8Array(),
+    isLE: true,
+  });
+  assert.strictEqual(sent.length, 0, 'XIUngrabDevice must NOT send a reply');
+  assert.strictEqual(mockServer.pointerGrab, null, 'XIUngrabDevice must clear pointerGrab');
+
+  // Void XI2 opcodes must NEVER send spurious replies
+  for (const voidOp of [
+    XINPUT_OPCODES.ChangeCursor,
+    XINPUT_OPCODES.AllowEvents,
+    XINPUT_OPCODES.ChangeProperty,
+    XINPUT_OPCODES.DeleteProperty,
+    XINPUT_OPCODES.WarpPointer,
+  ]) {
+    sent.length = 0;
+    xiHandler.execute(mockServer, {
+      client: { id: 5, sequenceNumber: 6 } as any,
+      opcode: OPCODES.XInput,
+      dataByte: voidOp,
+      reader: new BinaryReader(new Uint8Array(0), 0, true),
+      seq: 6,
+      payload: new Uint8Array(4),
+      isLE: true,
+    });
+    assert.strictEqual(sent.length, 0, `XI2 void opcode ${voidOp} must not send a reply`);
+  }
+
+  // XIQueryPointer must return direct child under pointer, NEVER the queried window itself (avoids GTK3 infinite loop)
+  {
+    const rootWin: any = { id: 1, parentId: 0, children: [0x3000], x: 0, y: 0, width: 1920, height: 1080, isTopLevel: false, mapped: true };
+    mockServer.windows.set(1, rootWin);
+    // Query root (1) at (150, 90) -> inside 0x3000 (100,50 400x300) -> child = 0x3000
+    sent.length = 0;
+    const wQpRoot = new BinaryWriter(8, true);
+    wQpRoot.writeCard32(1);
+    wQpRoot.writeCard16(2);
+    wQpRoot.writeCard16(0);
+    xiHandler.execute(mockServer, {
+      client: { id: 5, sequenceNumber: 7 } as any,
+      opcode: OPCODES.XInput,
+      dataByte: XINPUT_OPCODES.QueryPointer,
+      reader: new BinaryReader(wQpRoot.toUint8Array(), 0, true),
+      seq: 7,
+      payload: wQpRoot.toUint8Array(),
+      isLE: true,
+    });
+    assert.strictEqual(new DataView(sent[0].buffer).getUint32(12, true), 0x3000, 'XIQueryPointer(root) must return top-level child 0x3000');
+
+    // Query 0x3000 itself (no child under pointer) -> child MUST be 0, and win_x/win_y relative to 0x3000
+    sent.length = 0;
+    const wQpWin = new BinaryWriter(8, true);
+    wQpWin.writeCard32(0x3000);
+    wQpWin.writeCard16(2);
+    wQpWin.writeCard16(0);
+    xiHandler.execute(mockServer, {
+      client: { id: 5, sequenceNumber: 8 } as any,
+      opcode: OPCODES.XInput,
+      dataByte: XINPUT_OPCODES.QueryPointer,
+      reader: new BinaryReader(wQpWin.toUint8Array(), 0, true),
+      seq: 8,
+      payload: wQpWin.toUint8Array(),
+      isLE: true,
+    });
+    const dvQp = new DataView(sent[0].buffer);
+    assert.strictEqual(dvQp.getUint32(12, true), 0, 'XIQueryPointer(0x3000) must return child=0 when no child contains pointer');
+    assert.strictEqual(dvQp.getInt32(24, true), 50 << 16, 'win_x must be rootX - win.x (50)');
+    assert.strictEqual(dvQp.getInt32(28, true), 40 << 16, 'win_y must be rootY - win.y (40)');
+  }
+
+  console.log('✔ XI2 GenericEvent wire format, XGE, SelectEvents, GrabDevice & void opcodes verified');
+}
+
+// Test fzstd decompression & PWA manifest validity
+{
+  // Valid raw-block zstd frame for "hello zstd": magic 28 b5 2f fd, fhd=0x20 (single segment, 1-byte FCS), fcs=10, block header=(last=1, raw=0, size=10 -> 0x51 0x00 0x00)
+  const zstdHello = new Uint8Array([
+    0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x0a, 0x51, 0x00, 0x00,
+    ...Buffer.from('hello zstd'),
+  ]);
+  const decoded = new TextDecoder().decode(zstdDecompress(zstdHello));
+  assert.strictEqual(decoded, 'hello zstd', 'fzstd must decode zstd frame');
+
+  const manifestPath = path.resolve(process.cwd(), 'public/manifest.webmanifest');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.strictEqual(manifest.display, 'standalone', 'PWA manifest must use standalone display');
+  assert.ok(manifest.icons.some((i: any) => i.sizes === '192x192' && i.type === 'image/png'), 'PWA manifest must include 192x192 PNG');
+  assert.ok(manifest.icons.some((i: any) => i.sizes === '512x512' && i.type === 'image/png'), 'PWA manifest must include 512x512 PNG');
+  assert.ok(fs.existsSync(path.resolve(process.cwd(), 'public/sw.js')), 'PWA service worker public/sw.js must exist');
+  console.log('✔ fzstd decompression & PWA manifest/SW assets verified');
+}
+
+// Test Keyboard Layout Presets, IME Unicode resolution & XkbMapNotify
+{
+  assert.strictEqual(getKeyboardLayout(), 'auto');
+
+  assert.strictEqual(setKeyboardLayout('de'), true, 'switching to DE must report change');
+  assert.strictEqual(KEYCODE_MAP.get(29)?.keysym, 0x007a, 'DE KeyY (29) must map to z');
+  assert.strictEqual(KEYCODE_MAP.get(52)?.keysym, 0x0079, 'DE KeyZ (52) must map to y');
+  assert.strictEqual(KEYCODE_MAP.get(34)?.keysym, 0x00fc, 'DE BracketLeft (34) must map to ü');
+  assert.strictEqual(resolveDomKeyEvent({ code: 'KeyY', key: 'y' } as any).code, 29, 'Explicit DE layout must resolve by physical e.code');
+
+  assert.strictEqual(setKeyboardLayout('il'), true, 'switching to IL must report change');
+  assert.strictEqual(KEYCODE_MAP.get(38)?.keysym, 0x010005e9, 'IL KeyA (38) must map to Hebrew ש');
+
+  assert.strictEqual(setKeyboardLayout('auto'), true, 'switching back to auto must restore US base');
+  assert.strictEqual(KEYCODE_MAP.get(29)?.keysym, 0x0079, 'Auto KeyY (29) restored to y');
+
+  const cjk1 = resolveUnicodeChar('你');
+  assert.ok(cjk1.code >= 200 && cjk1.code <= 250, 'IME CJK char must bind dynamic keycode 200..250');
+  assert.strictEqual(cjk1.mappingChanged, true, 'First CJK bind must set mappingChanged=true');
+  assert.strictEqual(KEYCODE_MAP.get(cjk1.code)?.keysym, 0x01004f60, 'CJK keysym must be 0x01000000 | codePoint');
+  const cjk2 = resolveUnicodeChar('你');
+  assert.strictEqual(cjk2.code, cjk1.code, 'Repeated CJK char must reuse keycode');
+  assert.strictEqual(cjk2.mappingChanged, false, 'Repeated CJK char must not re-broadcast mapping');
+
+  const xkbEv = serializeXkbMapNotify(42, 9999, cjk1.code, 1, true);
+  assert.strictEqual(xkbEv.length, 32, 'XkbMapNotify must be 32 bytes');
+  assert.strictEqual(xkbEv[0], 85, 'XKEYBOARD firstEvent = 85');
+  assert.strictEqual(xkbEv[1], 1, 'xkbType = XkbMapNotify (1)');
+  assert.strictEqual(new DataView(xkbEv.buffer).getUint16(10, true), 0x03, 'changed = Types|Syms');
+  assert.strictEqual(xkbEv[16], cjk1.code, 'firstKeySym matches');
+  assert.strictEqual(xkbEv[17], 1, 'nKeySyms matches');
+
+  console.log('✔ Keyboard layouts, IME Unicode resolution & XkbMapNotify verified');
 }
 
 console.log('ALL UNIT TESTS PASSED! 🚀');

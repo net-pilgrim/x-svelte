@@ -237,9 +237,11 @@
   style:height="{win.overrideRedirect ? winHeight : winHeight + TITLEBAR_HEIGHT}px"
   style:--wm-titlebar-height="{TITLEBAR_HEIGHT}px"
   style:z-index={win.overrideRedirect ? 9999 : (win.zIndex || 10)}
-  onpointerdown={() => {
+  onpointerdown={(e) => {
     (document.activeElement as HTMLElement)?.blur?.();
-    serverState.focusWindow(win.id);
+    if (!(e.target as HTMLElement)?.closest?.('.x11-viewport')) {
+      serverState.focusWindow(win.id);
+    }
   }}
   oncontextmenu={(e) => e.preventDefault()}
   role="application"
@@ -283,10 +285,17 @@
     style:background={win.overrideRedirect || win.shaped ? 'transparent' : (win.backgroundPixel !== undefined ? pixelToHex(win.backgroundPixel) : '#000000')}
     onpointermove={(e) => serverState.handlePointerMotion(win.id, e)}
     onpointerdown={(e) => {
-      (document.activeElement as HTMLElement)?.blur?.();
+      if (e.pointerType !== 'touch') {
+        const ime = document.querySelector<HTMLTextAreaElement>('.x11-dummy-input');
+        if (ime) ime.focus({ preventScroll: true });
+        else (document.activeElement as HTMLElement)?.blur?.();
+      } else {
+        (document.activeElement as HTMLElement)?.blur?.();
+      }
       serverState.handleButtonEvent(win.id, e, true);
     }}
     onpointerup={(e) => serverState.handleButtonEvent(win.id, e, false)}
+    onwheel={(e) => serverState.handleWheelEvent(win.id, e)}
     oncontextmenu={(e) => e.preventDefault()}
     role="presentation"
   >

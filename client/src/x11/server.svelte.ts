@@ -1,3 +1,4 @@
+import { decompress as zstdDecompress } from 'fzstd';
 import {
   createDefaultOpcodeRegistry,
   OpcodeRegistry,
@@ -14,6 +15,7 @@ import {
   OpcodeCategory,
   getOpcodeCategory,
   EVENT_MASKS,
+  XI2_EVENTS,
   buildConnectionSetupReply,
   buildErrorPacket,
   buildReplyPacket,
@@ -22,6 +24,8 @@ import {
   serializeKeyEvent,
   serializeCrossingEvent,
   serializeFocusEvent,
+  serializeXIDeviceEvent,
+  serializeXICrossingEvent,
   serializeExpose,
   serializeConfigureNotify,
   serializeMapNotify,
@@ -31,10 +35,20 @@ import {
   serializeNoExposure,
   serializePropertyNotify,
   serializeRRScreenChangeNotify,
+  serializeXkbMapNotify,
 } from './protocol';
 import { AtomTable } from './atoms';
 import { DEFAULT_RESOURCE_MANAGER } from './resources';
-import { KEYCODE_MAP, KEYSYMS, domEventToKeycode } from './keysyms';
+import {
+  KEYCODE_MAP,
+  KEYSYMS,
+  MODIFIER_KEYCODES,
+  domEventToKeycode,
+  resolveDomKeyEvent,
+  resolveUnicodeChar,
+  getKeyboardLayout,
+  setKeyboardLayout as applyKeyboardLayout,
+} from './keysyms';
 import {
   pixelToHex,
   renderPolyArc,
@@ -76,13 +90,19 @@ export class X11Server implements IX11ServerContext {
   public clients = new Map<number, X11ClientConnection>();
   public selections = new Map<number, { owner: number; time: number }>();
   public xiRawMotionClients = new Set<number>();
+  public xkbEventClients = new Set<number>();
+  public keyboardLayout = $state<string>(getKeyboardLayout());
   private _lastRawMotionAt = 0;
   private _rawMotionTimer: ReturnType<typeof setTimeout> | null = null;
+  private _wheelAccumX = 0;
+  private _wheelAccumY = 0;
+  private _lastWheelAt = 0;
   public readonly clipboardWindowId = 0x00fffffe;
   public clipboardText = $state<string>('');
   public clipboardImageUrl = $state<string | null>(null);
   public hostClipboardText = '';
   public clipboardImageBytes: Uint8Array | null = null;
+  public pendingPrintJobs = $state<Array<{ id: string; title: string; url: string; bytes: number }>>([]);
   private clipboardIncr = new Map<number, { chunks: Uint8Array[]; typeAtom: number; totalBytes: number }>();
 
   public screenWidth = typeof window !== 'undefined' ? (window.innerWidth || 1920) : 1920;
@@ -158,6 +178,9 @@ export class X11Server implements IX11ServerContext {
   public rootPointerX = 100;
   public rootPointerY = 100;
   public pointerButtons = 0;
+  public pressedKeycodes = new Set<number>();
+  public lockedModifiers = 0;
+  private activeDomCodeToKeycode = new Map<string, number>();
   public workspaceRect: { left: number; top: number } | null = null;
   public inputFocusWindowId: XID | null = null;
   public lastHoverWindowId: XID | null = null;
@@ -173,6 +196,7 @@ export class X11Server implements IX11ServerContext {
   private restoreLastAckedWalSeq = 0n;
   private suppressOutbound = false;
   private isRestoring = false;
+  private isProcessingFrames = false;
   private pendingWsFrames: Uint8Array[] = [];
   private _checkpointTimer: ReturnType<typeof setInterval> | null = null;
   private _lastCheckpointAt = 0;
@@ -533,7 +557,10 @@ export class X11Server implements IX11ServerContext {
     const rawPort = typeof window !== 'undefined' ? window.location.port : '6080';
     const port = rawPort === '5173' ? '6080' : rawPort;
     const portPart = port ? `:${port}` : '';
-    const url = wsUrl || `${proto}//${host}${portPart}/ws`;
+    const baseUrl = wsUrl || `${proto}//${host}${portPart}/ws`;
+    const url = baseUrl.includes('compress=')
+      ? baseUrl
+      : `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}compress=zstd`;
 
     this.addLog(`Connecting to bridge WebSocket: ${url}`, 'info');
 
@@ -575,6 +602,7 @@ export class X11Server implements IX11ServerContext {
       this.restoreLastAckedWalSeq = 0n;
       this.suppressOutbound = false;
       this.isRestoring = false;
+      this.isProcessingFrames = false;
       this.pendingWsFrames = [];
       this.addLog('Connected to X11 WebSocket bridge!', 'info');
     };
@@ -603,19 +631,79 @@ export class X11Server implements IX11ServerContext {
       } else {
         return;
       }
-      if (data.length < 5) return;
+      if (data.length < 2) return;
       this._rxWindow += data.length;
       this._rxTotal += data.length;
 
-      if (this.isRestoring) {
-        this.pendingWsFrames.push(data);
-        return;
+      // shortcut: browser-to-server frames stay uncompressed (fzstd is decode-only); upgrade to a WASM zstd encoder if outbound checkpoints become bandwidth-bound
+      if (data[0] === 9) {
+        try {
+          data = zstdDecompress(data.subarray(1));
+        } catch (err) {
+          this.addLog(`Failed to decompress zstd frame: ${err}`, 'error');
+          return;
+        }
       }
-      await this.processWsFrame(data);
+      if (data.length < 5) return;
+
+      this.pendingWsFrames.push(data);
+      if (!this.isProcessingFrames) {
+        void this.drainWsFrames();
+      }
     };
   }
 
-  private dispatchCoreFrame(data: Uint8Array) {
+  private async drainWsFrames() {
+    if (this.isProcessingFrames) return;
+    this.isProcessingFrames = true;
+    try {
+      while (this.pendingWsFrames.length > 0) {
+        const next = this.pendingWsFrames.shift()!;
+        await this.processWsFrame(next);
+      }
+    } finally {
+      this.isProcessingFrames = false;
+    }
+  }
+
+  private async handleImageBlit(data: Uint8Array) {
+    // [11][clientId u32][drawable u32][gc u32][dstX i16][dstY i16][w u16][h u16][codec u8][bytes...]
+    if (data.length <= 22) return;
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const clientId = view.getUint32(1, false);
+    const drawableId = view.getUint32(5, false);
+    const dstX = view.getInt16(13, false);
+    const dstY = view.getInt16(15, false);
+    const width = view.getUint16(17, false);
+    const height = view.getUint16(19, false);
+    const codec = data[21];
+    const encoded = data.subarray(22);
+
+    const client = this.clients.get(clientId);
+    if (client) {
+      client.sequenceNumber = (client.sequenceNumber + 1) & 0xffff;
+    }
+
+    const ctx = this.getDrawableCtx(drawableId);
+    if (!ctx || width <= 0 || height <= 0) return;
+
+    const mime = codec === 1 ? 'image/jpeg' : codec === 2 ? 'image/webp' : 'image/png';
+    try {
+      const blob = new Blob([new Uint8Array(encoded)], { type: mime });
+      const bitmap = await createImageBitmap(blob);
+      const offset = this.getDrawableOffset(drawableId);
+      ctx.drawImage(bitmap, offset.x + dstX, offset.y + dstY, width, height);
+      bitmap.close();
+      const win = this.windows.get(drawableId);
+      if (win) {
+        this.applyShapeMask(this.getTopLevelWindow(win));
+      }
+    } catch (err) {
+      this.addLog(`ImageBlit decode failed for 0x${drawableId.toString(16)}: ${err}`, 'warn');
+    }
+  }
+
+  private async dispatchCoreFrame(data: Uint8Array) {
     if (data.length < 5) return;
     const msgType = data[0];
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -628,6 +716,8 @@ export class X11Server implements IX11ServerContext {
       this.handleClientData(clientId, payload);
     } else if (msgType === 3) {
       this.handleClientDisconnect(clientId);
+    } else if (msgType === 11) {
+      await this.handleImageBlit(data);
     }
   }
 
@@ -635,9 +725,9 @@ export class X11Server implements IX11ServerContext {
     const msgType = data[0];
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
 
-    if (msgType === 1 || msgType === 2 || msgType === 3) {
+    if (msgType === 1 || msgType === 2 || msgType === 3 || msgType === 11) {
       this.walSeq += 1n;
-      this.dispatchCoreFrame(data);
+      await this.dispatchCoreFrame(data);
       this.scheduleAck();
       if (this.walSeq - this.lastCheckpointedWalSeq >= 200n && Date.now() - this._lastCheckpointAt >= 2000) {
         this.sendCheckpoint();
@@ -664,11 +754,6 @@ export class X11Server implements IX11ServerContext {
       } finally {
         this.isRestoring = false;
       }
-
-      while (this.pendingWsFrames.length > 0 && !this.isRestoring) {
-        const next = this.pendingWsFrames.shift()!;
-        await this.processWsFrame(next);
-      }
       return;
     }
 
@@ -678,7 +763,27 @@ export class X11Server implements IX11ServerContext {
       const inner = data.subarray(9);
       this.walSeq = seq;
       this.suppressOutbound = seq <= this.restoreLastAckedWalSeq;
-      this.dispatchCoreFrame(inner);
+      await this.dispatchCoreFrame(inner);
+      return;
+    }
+
+    if (msgType === 10 && data.length >= 2) {
+      // MsgPrintJob: [10][JSON {"id","title","url","bytes"}]
+      try {
+        const job = JSON.parse(new TextDecoder().decode(data.subarray(1))) as {
+          id: string;
+          title: string;
+          url: string;
+          bytes: number;
+        };
+        if (job && job.id && job.url) {
+          this.pendingPrintJobs = [job, ...this.pendingPrintJobs.filter((j) => j.id !== job.id)].slice(0, 5);
+          this.addLog(`Print job ready: ${job.title} (${job.bytes} bytes)`, 'info');
+          void this.triggerBrowserPrint(job);
+        }
+      } catch (err) {
+        this.addLog(`Invalid print job payload: ${err}`, 'warn');
+      }
       return;
     }
 
@@ -695,6 +800,50 @@ export class X11Server implements IX11ServerContext {
         `Session restored (walSeq=${curSeq}, clients=${this.clients.size}, windows=${this.windows.size})`,
         'info'
       );
+    }
+  }
+
+  public dismissPrintJob(id: string) {
+    this.pendingPrintJobs = this.pendingPrintJobs.filter((j) => j.id !== id);
+  }
+
+  public async triggerBrowserPrint(job: { id: string; title: string; url: string }) {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    try {
+      const res = await fetch(job.url, { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      iframe.src = blobUrl;
+
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        iframe.remove();
+        URL.revokeObjectURL(blobUrl);
+      };
+
+      iframe.onload = () => {
+        try {
+          iframe.contentWindow?.addEventListener('afterprint', cleanup, { once: true });
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+        } catch {
+          // Fallback: user can click Print / Open PDF in the toast
+        }
+        setTimeout(cleanup, 60000);
+      };
+      document.body.appendChild(iframe);
+    } catch (err) {
+      this.addLog(`Failed to load print job ${job.title}: ${err}`, 'warn');
     }
   }
 
@@ -798,6 +947,9 @@ export class X11Server implements IX11ServerContext {
       eventMask: w.eventMask,
       allEventMasks: w.allEventMasks,
       clientEventMasks: Array.from(w.clientEventMasks.entries()),
+      xi2EventMasks: w.xi2EventMasks
+        ? Array.from(w.xi2EventMasks.entries()).map(([cid, dm]) => [cid, Array.from(dm.entries())])
+        : undefined,
       properties: Array.from(w.properties.entries()).map(([atom, prop]) => [
         atom,
         {
@@ -1027,6 +1179,11 @@ export class X11Server implements IX11ServerContext {
         eventMask: w.eventMask,
         allEventMasks: w.allEventMasks,
         clientEventMasks: new Map(w.clientEventMasks || []),
+        xi2EventMasks: w.xi2EventMasks
+          ? new Map(
+              w.xi2EventMasks.map(([cid, dm]: [number, Array<[number, number]>]) => [cid, new Map(dm)])
+            )
+          : undefined,
         properties: props,
         title: w.title,
         canvas,
@@ -1077,11 +1234,11 @@ export class X11Server implements IX11ServerContext {
     this._txTotal += packet.length;
   }
 
-  public sendEventToMask(win: X11Window, mask: number, buildPacket: (seq: number) => Uint8Array) {
+  public sendEventToMask(win: X11Window, mask: number, buildPacket: (seq: number) => Uint8Array, excludeClients?: Set<number>) {
     const sentClients = new Set<number>();
     if (win.clientEventMasks) {
       for (const [cid, cMask] of win.clientEventMasks.entries()) {
-        if ((cMask & mask) !== 0) {
+        if ((cMask & mask) !== 0 && !excludeClients?.has(cid)) {
           const c = this.clients.get(cid);
           if (c) {
             this.sendToClient(cid, buildPacket(c.sequenceNumber));
@@ -1090,12 +1247,138 @@ export class X11Server implements IX11ServerContext {
         }
       }
     }
-    if (!sentClients.has(win.clientId) && (win.eventMask & mask) !== 0) {
+    if (!sentClients.has(win.clientId) && !excludeClients?.has(win.clientId) && (win.eventMask & mask) !== 0) {
       const c = this.clients.get(win.clientId);
       if (c) {
         this.sendToClient(c.id, buildPacket(c.sequenceNumber));
       }
     }
+  }
+
+  private getXI2ClientsForEvent(win: X11Window, evtype: number, deviceId: number): number[] {
+    if (!win.xi2EventMasks || win.xi2EventMasks.size === 0) return [];
+    const bit = 1 << evtype;
+    const result: number[] = [];
+    for (const [cid, devMap] of win.xi2EventMasks.entries()) {
+      const combined = (devMap.get(0) ?? 0) | (devMap.get(1) ?? 0) | (devMap.get(deviceId) ?? 0);
+      if ((combined & bit) !== 0) {
+        result.push(cid);
+      }
+    }
+    return result;
+  }
+
+  private hasXI2EventMask(win: X11Window, evtype: number, deviceId: number): boolean {
+    return this.getXI2ClientsForEvent(win, evtype, deviceId).length > 0;
+  }
+
+  private sendCrossingEvent(
+    win: X11Window,
+    isEnter: boolean,
+    time: number,
+    rootX: number,
+    rootY: number,
+    state: number
+  ) {
+    const xiEvtype = isEnter ? XI2_EVENTS.Enter : XI2_EVENTS.Leave;
+    const coreMask = isEnter ? EVENT_MASKS.EnterWindow : EVENT_MASKS.LeaveWindow;
+    const origin = this.getWindowRootOrigin(win);
+    const winRelX = rootX - origin.x;
+    const winRelY = rootY - origin.y;
+
+    const xiClients = new Set<number>();
+    for (const cid of this.getXI2ClientsForEvent(win, xiEvtype, 2)) {
+      const c = this.clients.get(cid);
+      if (c) {
+        this.sendToClient(
+          cid,
+          serializeXICrossingEvent(
+            xiEvtype,
+            2,
+            c.sequenceNumber,
+            time,
+            this.rootWindowId,
+            win.id,
+            0,
+            rootX,
+            rootY,
+            winRelX,
+            winRelY,
+            state,
+            0,
+            3,
+            this.inputFocusWindowId === win.id,
+            c.byteOrder !== 'big'
+          )
+        );
+        xiClients.add(cid);
+      }
+    }
+
+    this.sendEventToMask(
+      win,
+      coreMask,
+      (seq) =>
+        serializeCrossingEvent(
+          isEnter,
+          seq,
+          time,
+          this.rootWindowId,
+          win.id,
+          0,
+          rootX,
+          rootY,
+          winRelX,
+          winRelY,
+          state
+        ),
+      xiClients
+    );
+  }
+
+  public sendFocusEvent(win: X11Window, isIn: boolean) {
+    const xiEvtype = isIn ? XI2_EVENTS.FocusIn : XI2_EVENTS.FocusOut;
+    const time = (typeof performance !== 'undefined' ? performance.now() : Date.now()) >>> 0;
+    const rootX = Math.round(this.rootPointerX);
+    const rootY = Math.round(this.rootPointerY);
+    const origin = this.getWindowRootOrigin(win);
+    const state = this.getKeyboardModifierState() | (this.pointerButtons & 0x1f00);
+
+    const xiClients = new Set<number>();
+    for (const cid of this.getXI2ClientsForEvent(win, xiEvtype, 3)) {
+      const c = this.clients.get(cid);
+      if (c) {
+        this.sendToClient(
+          cid,
+          serializeXICrossingEvent(
+            xiEvtype,
+            3,
+            c.sequenceNumber,
+            time,
+            this.rootWindowId,
+            win.id,
+            0,
+            rootX,
+            rootY,
+            rootX - origin.x,
+            rootY - origin.y,
+            state,
+            0,
+            3,
+            isIn,
+            c.byteOrder !== 'big'
+          )
+        );
+        xiClients.add(cid);
+      }
+    }
+
+    this.sendEventToMask(
+      win,
+      EVENT_MASKS.FocusChange,
+      (seq) => serializeFocusEvent(isIn, seq, win.id),
+      xiClients
+    );
   }
 
   public notifyPropertyChange(win: X11Window, atom: number, state: number) {
@@ -1165,6 +1448,10 @@ export class X11Server implements IX11ServerContext {
     for (const id of toRemove) {
       this.windows.delete(id);
     }
+    for (const win of this.windows.values()) {
+      win.xi2EventMasks?.delete(clientId);
+      win.clientEventMasks?.delete(clientId);
+    }
     if (this.activeWindowId && toRemove.includes(this.activeWindowId)) {
       this.activeWindowId = null;
     }
@@ -1176,6 +1463,7 @@ export class X11Server implements IX11ServerContext {
     }
     this.clients.delete(clientId);
     this.xiRawMotionClients.delete(clientId);
+    this.xkbEventClients.delete(clientId);
     // Trigger reactivity
     this.windows = new Map(this.windows);
   }
@@ -1401,13 +1689,14 @@ export class X11Server implements IX11ServerContext {
     const rootX = Math.round(this.rootPointerX);
     const rootY = Math.round(this.rootPointerY);
 
-    let state = 0;
+    let state = this.lockedModifiers & (0x02 | 0x10);
     if (e.buttons & 1) state |= 0x100; // Button1
     if (e.buttons & 4) state |= 0x200; // Button2
     if (e.buttons & 2) state |= 0x400; // Button3
     if (e.shiftKey) state |= 0x01;
     if (e.ctrlKey) state |= 0x04;
     if (e.altKey) state |= 0x08;
+    if (e.metaKey) state |= 0x40;
 
     const time = performance.now() >>> 0;
     const targetWin = this.findWindowAtRoot(rootX, rootY);
@@ -1432,7 +1721,10 @@ export class X11Server implements IX11ServerContext {
         if (grab.ownerEvents && isOwnerWindow) {
           let checkWin: X11Window | null = targetWin;
           while (checkWin && checkWin.id !== 0 && checkWin.id !== this.rootWindowId) {
-            if (checkWin.eventMask & motionMask) {
+            if (
+              (grab.isXI2 && this.hasXI2EventMask(checkWin, XI2_EVENTS.Motion, 2)) ||
+              (!grab.isXI2 && (checkWin.eventMask & motionMask) !== 0)
+            ) {
               deliveredNormally = true;
               break;
             }
@@ -1442,10 +1734,34 @@ export class X11Server implements IX11ServerContext {
         }
 
         if (!deliveredNormally) {
-          if ((grab.eventMask & motionMask) !== 0 || grab.eventMask === 0) {
-            const grabOrigin = this.getWindowRootOrigin(grabWin);
-            const winRelX = rootX - grabOrigin.x;
-            const winRelY = rootY - grabOrigin.y;
+          const grabOrigin = this.getWindowRootOrigin(grabWin);
+          const winRelX = rootX - grabOrigin.x;
+          const winRelY = rootY - grabOrigin.y;
+          if (grab.isXI2) {
+            const xiMask = grab.xiEventMask ?? 0;
+            if ((xiMask & (1 << XI2_EVENTS.Motion)) !== 0 || xiMask === 0) {
+              this.sendToClient(
+                grabClient.id,
+                serializeXIDeviceEvent(
+                  XI2_EVENTS.Motion,
+                  2,
+                  grabClient.sequenceNumber,
+                  time,
+                  0,
+                  this.rootWindowId,
+                  grabWin.id,
+                  0,
+                  rootX,
+                  rootY,
+                  winRelX,
+                  winRelY,
+                  state,
+                  grabClient.byteOrder !== 'big'
+                )
+              );
+              return;
+            }
+          } else if ((grab.eventMask & motionMask) !== 0 || grab.eventMask === 0) {
             const packet = serializeMotionNotify(
               grabClient.sequenceNumber,
               time,
@@ -1467,81 +1783,74 @@ export class X11Server implements IX11ServerContext {
       }
     }
 
-    // Crossing events (EnterNotify / LeaveNotify)
+    // Crossing events (EnterNotify / LeaveNotify + XI_Enter / XI_Leave)
     if (this.lastHoverWindowId !== targetWin.id) {
       if (this.lastHoverWindowId) {
         const prevWin = this.windows.get(this.lastHoverWindowId);
-        if (prevWin && (prevWin.eventMask & EVENT_MASKS.LeaveWindow)) {
-          const prevClient = this.clients.get(prevWin.clientId);
-          if (prevClient) {
-            const pOrigin = this.getWindowRootOrigin(prevWin);
-            this.sendToClient(
-              prevClient.id,
-              serializeCrossingEvent(
-                false,
-                prevClient.sequenceNumber,
-                time,
-                this.rootWindowId,
-                prevWin.id,
-                0,
-                rootX,
-                rootY,
-                rootX - pOrigin.x,
-                rootY - pOrigin.y,
-                state
-              )
-            );
-          }
+        if (prevWin) {
+          this.sendCrossingEvent(prevWin, false, time, rootX, rootY, state);
         }
       }
 
       this.lastHoverWindowId = targetWin.id;
-      if (targetWin.eventMask & EVENT_MASKS.EnterWindow) {
-        const targetClient = this.clients.get(targetWin.clientId);
-        if (targetClient) {
-          const tOrigin = this.getWindowRootOrigin(targetWin);
-          this.sendToClient(
-            targetClient.id,
-            serializeCrossingEvent(
-              true,
-              targetClient.sequenceNumber,
-              time,
-              this.rootWindowId,
-              targetWin.id,
-              0,
-              rootX,
-              rootY,
-              rootX - tOrigin.x,
-              rootY - tOrigin.y,
-              state
-            )
-          );
-        }
-      }
+      this.sendCrossingEvent(targetWin, true, time, rootX, rootY, state);
     }
 
-    // MotionNotify propagation
+    // MotionNotify / XI_Motion propagation
+    const coreMotionMask = EVENT_MASKS.PointerMotion | EVENT_MASKS.PointerMotionHint;
     let cur: X11Window | null = targetWin;
     while (cur && cur.id !== 0 && cur.id !== this.rootWindowId) {
-      if (cur.eventMask & (EVENT_MASKS.PointerMotion | EVENT_MASKS.PointerMotionHint)) {
-        const client = this.clients.get(cur.clientId);
-        if (client) {
-          const curOrigin = this.getWindowRootOrigin(cur);
-          const winRelX = rootX - curOrigin.x;
-          const winRelY = rootY - curOrigin.y;
-          const packet = serializeMotionNotify(
-            client.sequenceNumber,
-            time,
-            this.rootWindowId,
-            cur.id,
-            0,
-            rootX,
-            rootY,
-            winRelX,
-            winRelY,
-            state
+      const xiClients = this.getXI2ClientsForEvent(cur, XI2_EVENTS.Motion, 2);
+      const hasCore = ((cur.allEventMasks | cur.eventMask) & coreMotionMask) !== 0;
+      if (xiClients.length > 0 || hasCore) {
+        const curOrigin = this.getWindowRootOrigin(cur);
+        const winRelX = rootX - curOrigin.x;
+        const winRelY = rootY - curOrigin.y;
+        const sentXI2 = new Set<number>();
+        for (const cid of xiClients) {
+          const client = this.clients.get(cid);
+          if (client) {
+            this.sendToClient(
+              cid,
+              serializeXIDeviceEvent(
+                XI2_EVENTS.Motion,
+                2,
+                client.sequenceNumber,
+                time,
+                0,
+                this.rootWindowId,
+                cur.id,
+                0,
+                rootX,
+                rootY,
+                winRelX,
+                winRelY,
+                state,
+                client.byteOrder !== 'big'
+              )
+            );
+            sentXI2.add(cid);
+          }
+        }
+        if (hasCore) {
+          this.sendEventToMask(
+            cur,
+            coreMotionMask,
+            (seq) =>
+              serializeMotionNotify(
+                seq,
+                time,
+                this.rootWindowId,
+                cur!.id,
+                0,
+                rootX,
+                rootY,
+                winRelX,
+                winRelY,
+                state
+              ),
+            sentXI2
           );
-          this.sendToClient(client.id, packet);
         }
         break;
       }
@@ -1551,28 +1860,78 @@ export class X11Server implements IX11ServerContext {
   }
 
   public handleButtonEvent(windowId: XID, e: MouseEvent, isPress: boolean) {
+    let button = 1;
+    if (e.button === 1) button = 2; // Middle
+    else if (e.button === 2) button = 3; // Right
+    this.dispatchPointerButton(windowId, button, e, isPress);
+  }
+
+  public handleWheelEvent(windowId: XID, e: WheelEvent) {
+    e.preventDefault();
+    const now = Date.now();
+    if (now - this._lastWheelAt > 300) {
+      this._wheelAccumX = 0;
+      this._wheelAccumY = 0;
+    }
+    this._lastWheelAt = now;
+
+    const scale = e.deltaMode === 1 ? 34 : e.deltaMode === 2 ? 400 : 1;
+    const dx = e.deltaX * scale;
+    const dy = e.deltaY * scale;
+
+    if (dy !== 0) {
+      if ((dy > 0 && this._wheelAccumY < 0) || (dy < 0 && this._wheelAccumY > 0)) {
+        this._wheelAccumY = 0;
+      }
+      this._wheelAccumY += dy;
+      if (Math.abs(this._wheelAccumY) >= 50) {
+        const steps = Math.max(1, Math.min(5, Math.round(Math.abs(this._wheelAccumY) / 100)));
+        const btn = this._wheelAccumY < 0 ? 4 : 5;
+        this._wheelAccumY = 0;
+        for (let i = 0; i < steps; i++) {
+          this.dispatchPointerButton(windowId, btn, e, true);
+          this.dispatchPointerButton(windowId, btn, e, false);
+        }
+      }
+    }
+
+    if (dx !== 0) {
+      if ((dx > 0 && this._wheelAccumX < 0) || (dx < 0 && this._wheelAccumX > 0)) {
+        this._wheelAccumX = 0;
+      }
+      this._wheelAccumX += dx;
+      if (Math.abs(this._wheelAccumX) >= 50) {
+        const steps = Math.max(1, Math.min(5, Math.round(Math.abs(this._wheelAccumX) / 100)));
+        const btn = this._wheelAccumX < 0 ? 6 : 7;
+        this._wheelAccumX = 0;
+        for (let i = 0; i < steps; i++) {
+          this.dispatchPointerButton(windowId, btn, e, true);
+          this.dispatchPointerButton(windowId, btn, e, false);
+        }
+      }
+    }
+  }
+
+  private dispatchPointerButton(windowId: XID, button: number, e: MouseEvent, isPress: boolean) {
     this.updateRootPointer(e.clientX, e.clientY, e.buttons);
     const rootX = Math.round(this.rootPointerX);
     const rootY = Math.round(this.rootPointerY);
 
     const targetWin = this.findWindowAtRoot(rootX, rootY);
-    if (isPress && targetWin.id !== this.rootWindowId) {
+    if (isPress && button <= 3 && targetWin.id !== this.rootWindowId) {
       const topWin = this.getTopLevelWindow(targetWin);
       if (!topWin.overrideRedirect) {
         this.focusWindow(topWin.id);
       }
     }
 
-    let button = 1;
-    if (e.button === 1) button = 2; // Middle
-    else if (e.button === 2) button = 3; // Right
-
-    let state = 0;
+    let state = this.lockedModifiers & (0x02 | 0x10);
     if (e.shiftKey) state |= 0x01;
     if (e.ctrlKey) state |= 0x04;
     if (e.altKey) state |= 0x08;
+    if (e.metaKey) state |= 0x40;
 
-    if (isPress) {
+    if (isPress || button >= 4) {
       if ((e.buttons & 1) && button !== 1) state |= 0x100;
       if ((e.buttons & 4) && button !== 2) state |= 0x200;
       if ((e.buttons & 2) && button !== 3) state |= 0x400;
@@ -1583,6 +1942,7 @@ export class X11Server implements IX11ServerContext {
     }
 
     const mask = isPress ? EVENT_MASKS.ButtonPress : EVENT_MASKS.ButtonRelease;
+    const xiEvtype = isPress ? XI2_EVENTS.ButtonPress : XI2_EVENTS.ButtonRelease;
     const time = performance.now() >>> 0;
 
     if (this.pointerGrab) {
@@ -1595,7 +1955,10 @@ export class X11Server implements IX11ServerContext {
         if (grab.ownerEvents && isOwnerWindow) {
           let checkWin: X11Window | null = targetWin;
           while (checkWin && checkWin.id !== 0 && checkWin.id !== this.rootWindowId) {
-            if (checkWin.eventMask & mask) {
+            if (
+              (grab.isXI2 && this.hasXI2EventMask(checkWin, xiEvtype, 2)) ||
+              (!grab.isXI2 && (checkWin.eventMask & mask) !== 0)
+            ) {
               deliveredNormally = true;
               break;
             }
@@ -1605,28 +1968,55 @@ export class X11Server implements IX11ServerContext {
         }
 
         if (!deliveredNormally) {
-          const wantsEvent = (grab.eventMask & mask) !== 0 || (grab.eventMask === 0);
-          if (wantsEvent) {
-            const grabOrigin = this.getWindowRootOrigin(grabWin);
-            const winRelX = rootX - grabOrigin.x;
-            const winRelY = rootY - grabOrigin.y;
-            const packet = serializeButtonEvent(
-              isPress,
-              button,
-              grabClient.sequenceNumber,
-              time,
-              this.rootWindowId,
-              grabWin.id,
-              0,
-              rootX,
-              rootY,
-              winRelX,
-              winRelY,
-              state
-            );
-            this.sendToClient(grabClient.id, packet);
-            this.addLog(`Grabbed Button${isPress ? 'Press' : 'Release'} #${button} -> 0x${grabWin.id.toString(16)} at (${winRelX},${winRelY})`, 'x11');
-            return;
+          const grabOrigin = this.getWindowRootOrigin(grabWin);
+          const winRelX = rootX - grabOrigin.x;
+          const winRelY = rootY - grabOrigin.y;
+          if (grab.isXI2) {
+            const xiMask = grab.xiEventMask ?? 0;
+            if ((xiMask & (1 << xiEvtype)) !== 0 || xiMask === 0) {
+              this.sendToClient(
+                grabClient.id,
+                serializeXIDeviceEvent(
+                  xiEvtype,
+                  2,
+                  grabClient.sequenceNumber,
+                  time,
+                  button,
+                  this.rootWindowId,
+                  grabWin.id,
+                  0,
+                  rootX,
+                  rootY,
+                  winRelX,
+                  winRelY,
+                  state,
+                  grabClient.byteOrder !== 'big'
+                )
+              );
+              this.addLog(`Grabbed XI_Button${isPress ? 'Press' : 'Release'} #${button} -> 0x${grabWin.id.toString(16)} at (${winRelX},${winRelY})`, 'x11');
+              return;
+            }
+          } else {
+            const wantsEvent = (grab.eventMask & mask) !== 0 || (grab.eventMask === 0);
+            if (wantsEvent) {
+              const packet = serializeButtonEvent(
+                isPress,
+                button,
+                grabClient.sequenceNumber,
+                time,
+                this.rootWindowId,
+                grabWin.id,
+                0,
+                rootX,
+                rootY,
+                winRelX,
+                winRelY,
+                state
+              );
+              this.sendToClient(grabClient.id, packet);
+              this.addLog(`Grabbed Button${isPress ? 'Press' : 'Release'} #${button} -> 0x${grabWin.id.toString(16)} at (${winRelX},${winRelY})`, 'x11');
+              return;
+            }
           }
         }
       } else {
@@ -1634,11 +2024,11 @@ export class X11Server implements IX11ServerContext {
       }
     }
 
-    // Propagate up to an ancestor that has ButtonPress/Release masked
+    // Propagate up to an ancestor that has ButtonPress/Release or XI2 button masked
     let eventWin: X11Window | null = null;
     let cur: X11Window | null = targetWin;
     while (cur && cur.id !== 0 && cur.id !== this.rootWindowId) {
-      if (cur.eventMask & mask) {
+      if (this.hasXI2EventMask(cur, xiEvtype, 2) || ((cur.allEventMasks | cur.eventMask) & mask) !== 0) {
         eventWin = cur;
         break;
       }
@@ -1651,47 +2041,178 @@ export class X11Server implements IX11ServerContext {
     }
 
     if (eventWin) {
-      const client = this.clients.get(eventWin.clientId);
-      if (client) {
-        const eventOrigin = this.getWindowRootOrigin(eventWin);
-        const winRelX = rootX - eventOrigin.x;
-        const winRelY = rootY - eventOrigin.y;
+      const eventOrigin = this.getWindowRootOrigin(eventWin);
+      const winRelX = rootX - eventOrigin.x;
+      const winRelY = rootY - eventOrigin.y;
 
-        let childId = 0;
-        if (eventWin.id !== targetWin.id) {
-          let c: X11Window | null = targetWin;
-          while (c && c.parentId !== eventWin.id && c.parentId !== 0) {
-            c = this.windows.get(c.parentId) || null;
-          }
-          if (c && c.parentId === eventWin.id) {
-            childId = c.id;
-          }
+      let childId = 0;
+      if (eventWin.id !== targetWin.id) {
+        let c: X11Window | null = targetWin;
+        while (c && c.parentId !== eventWin.id && c.parentId !== 0) {
+          c = this.windows.get(c.parentId) || null;
         }
+        if (c && c.parentId === eventWin.id) {
+          childId = c.id;
+        }
+      }
 
-        const packet = serializeButtonEvent(
-          isPress,
-          button,
-          client.sequenceNumber,
-          time,
-          this.rootWindowId,
-          eventWin.id,
-          childId,
-          rootX,
-          rootY,
-          winRelX,
-          winRelY,
-          state
+      const xiClients = this.getXI2ClientsForEvent(eventWin, xiEvtype, 2);
+      const sentXI2 = new Set<number>();
+      for (const cid of xiClients) {
+        const client = this.clients.get(cid);
+        if (client) {
+          this.sendToClient(
+            cid,
+            serializeXIDeviceEvent(
+              xiEvtype,
+              2,
+              client.sequenceNumber,
+              time,
+              button,
+              this.rootWindowId,
+              eventWin.id,
+              childId,
+              rootX,
+              rootY,
+              winRelX,
+              winRelY,
+              state,
+              client.byteOrder !== 'big'
+            )
+          );
+          sentXI2.add(cid);
+        }
+      }
+
+      const hasCore = ((eventWin.allEventMasks | eventWin.eventMask) & mask) !== 0;
+      if (hasCore) {
+        this.sendEventToMask(
+          eventWin,
+          mask,
+          (seq) =>
+            serializeButtonEvent(
+              isPress,
+              button,
+              seq,
+              time,
+              this.rootWindowId,
+              eventWin!.id,
+              childId,
+              rootX,
+              rootY,
+              winRelX,
+              winRelY,
+              state
+            ),
+          sentXI2
         );
-        this.sendToClient(client.id, packet);
-        this.addLog(`Button${isPress ? 'Press' : 'Release'} #${button} -> 0x${eventWin.id.toString(16)} at (${winRelX},${winRelY})`, 'x11');
+      } else if (sentXI2.size === 0) {
+        const client = this.clients.get(eventWin.clientId);
+        if (client) {
+          this.sendToClient(
+            client.id,
+            serializeButtonEvent(
+              isPress,
+              button,
+              client.sequenceNumber,
+              time,
+              this.rootWindowId,
+              eventWin.id,
+              childId,
+              rootX,
+              rootY,
+              winRelX,
+              winRelY,
+              state
+            )
+          );
+        }
+      }
+      this.addLog(`${sentXI2.size > 0 ? 'XI_' : ''}Button${isPress ? 'Press' : 'Release'} #${button} -> 0x${eventWin.id.toString(16)} at (${winRelX},${winRelY})`, 'x11');
+    }
+  }
+
+  public getKeyboardModifierState(): number {
+    let mask = this.lockedModifiers & (0x02 | 0x10);
+    for (const kc of this.pressedKeycodes) {
+      const modBit = MODIFIER_KEYCODES.get(kc);
+      if (modBit && modBit !== 0x02 && modBit !== 0x10) {
+        mask |= modBit;
+      }
+    }
+    return mask;
+  }
+
+  public initKeyboardLayout() {
+    if (typeof localStorage === 'undefined') return;
+    const saved = localStorage.getItem('x_svelte_kbd_layout');
+    if (saved) {
+      applyKeyboardLayout(saved);
+      this.keyboardLayout = getKeyboardLayout();
+    }
+  }
+
+  public setKeyboardLayout(layoutId: string) {
+    const changed = applyKeyboardLayout(layoutId);
+    this.keyboardLayout = getKeyboardLayout();
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('x_svelte_kbd_layout', this.keyboardLayout);
+    }
+    if (changed) {
+      this.broadcastMappingNotify(8, 248);
+      this.addLog(`Keyboard layout switched to ${this.keyboardLayout}`, 'info');
+    }
+  }
+
+  public sendKeycodeTap(keycode: number) {
+    const winId = this.keyboardGrab?.grabWindowId || this.inputFocusWindowId || this.activeWindowId || 0;
+    if (!winId || !keycode) return;
+    const state = this.getKeyboardModifierState() | (this.pointerButtons & 0x1f00);
+    this.dispatchKeyPacket(winId, keycode, true, state, 'ime-tap');
+    this.dispatchKeyPacket(winId, keycode, false, state, 'ime-tap');
+  }
+
+  public handleTextInput(text: string) {
+    if (!text) return;
+    const winId = this.keyboardGrab?.grabWindowId || this.inputFocusWindowId || this.activeWindowId || 0;
+    if (!winId) return;
+    for (const ch of Array.from(text)) {
+      const resolved = resolveUnicodeChar(ch);
+      if (!resolved.code) continue;
+      if (resolved.mappingChanged) {
+        this.broadcastMappingNotify(resolved.code, 1);
+      }
+      let state = (this.lockedModifiers & 0x10) | (this.pointerButtons & 0x1f00);
+      if (resolved.shiftOverride) state |= 0x01;
+      this.dispatchKeyPacket(winId, resolved.code, true, state, ch);
+      this.dispatchKeyPacket(winId, resolved.code, false, state, ch);
+    }
+  }
+
+  private broadcastMappingNotify(firstKeycode: number, count = 1) {
+    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now()) >>> 0;
+    for (const client of this.clients.values()) {
+      const isLE = client.byteOrder !== 'big';
+      const w = new BinaryWriter(32, isLE);
+      w.writeCard8(34); // MappingNotify
+      w.writeCard8(0);
+      w.writeCard16(client.sequenceNumber);
+      w.writeCard8(1); // request = Keyboard
+      w.writeCard8(firstKeycode & 0xff);
+      w.writeCard8(count & 0xff);
+      for (let i = 0; i < 25; i++) w.writeCard8(0);
+      this.sendToClient(client.id, w.toUint8Array());
+
+      if (this.xkbEventClients.has(client.id)) {
+        this.sendToClient(
+          client.id,
+          serializeXkbMapNotify(client.sequenceNumber, now, firstKeycode, count, isLE)
+        );
       }
     }
   }
 
-  public handleKeyEvent(windowId: XID, e: KeyboardEvent, isPress: boolean) {
-    const keycode = domEventToKeycode(e);
-    if (!keycode) return;
-
+  private dispatchKeyPacket(windowId: XID, keycode: number, isPress: boolean, state: number, label = '') {
     let targetWin: X11Window | null =
       (this.inputFocusWindowId ? this.windows.get(this.inputFocusWindowId) : null) ||
       (this.activeWindowId ? this.windows.get(this.activeWindowId) : null) ||
@@ -1707,6 +2228,12 @@ export class X11Server implements IX11ServerContext {
     }
     if (!targetWin) return;
 
+    const time = (typeof performance !== 'undefined' ? performance.now() : Date.now()) >>> 0;
+    const rootX = Math.round(this.rootPointerX);
+    const rootY = Math.round(this.rootPointerY);
+
+    const xiEvtype = isPress ? XI2_EVENTS.KeyPress : XI2_EVENTS.KeyRelease;
+
     if (this.keyboardGrab) {
       const grab = this.keyboardGrab;
       const grabWin = this.windows.get(grab.grabWindowId);
@@ -1714,34 +2241,53 @@ export class X11Server implements IX11ServerContext {
       if (grabWin && grabClient) {
         const isOwnerWindow = targetWin && targetWin.clientId === grab.clientId;
         if (!grab.ownerEvents || !isOwnerWindow) {
-          let state = 0;
-          if (e.shiftKey) state |= 0x01;
-          if (e.ctrlKey) state |= 0x04;
-          if (e.altKey) state |= 0x08;
-          if (e.metaKey) state |= 0x40;
-          const time = performance.now() >>> 0;
           const grabOrigin = this.getWindowRootOrigin(grabWin);
-          const rootX = Math.round(this.rootPointerX);
-          const rootY = Math.round(this.rootPointerY);
           const winRelX = rootX - grabOrigin.x;
           const winRelY = rootY - grabOrigin.y;
-          const packet = serializeKeyEvent(
-            isPress,
-            keycode,
-            grabClient.sequenceNumber,
-            time,
-            this.rootWindowId,
-            grabWin.id,
-            0,
-            rootX,
-            rootY,
-            winRelX,
-            winRelY,
-            state
-          );
-          this.sendToClient(grabClient.id, packet);
-          this.addLog(`Grabbed Key${isPress ? 'Press' : 'Release'} keycode=${keycode} ('${e.key}') -> 0x${grabWin.id.toString(16)}`, 'x11');
-          return;
+          if (grab.isXI2) {
+            const xiMask = grab.xiEventMask ?? 0;
+            if ((xiMask & (1 << xiEvtype)) !== 0 || xiMask === 0) {
+              this.sendToClient(
+                grabClient.id,
+                serializeXIDeviceEvent(
+                  xiEvtype,
+                  3,
+                  grabClient.sequenceNumber,
+                  time,
+                  keycode,
+                  this.rootWindowId,
+                  grabWin.id,
+                  0,
+                  rootX,
+                  rootY,
+                  winRelX,
+                  winRelY,
+                  state,
+                  grabClient.byteOrder !== 'big'
+                )
+              );
+              this.addLog(`Grabbed XI_Key${isPress ? 'Press' : 'Release'} keycode=${keycode} ('${label}') -> 0x${grabWin.id.toString(16)}`, 'x11');
+              return;
+            }
+          } else {
+            const packet = serializeKeyEvent(
+              isPress,
+              keycode,
+              grabClient.sequenceNumber,
+              time,
+              this.rootWindowId,
+              grabWin.id,
+              0,
+              rootX,
+              rootY,
+              winRelX,
+              winRelY,
+              state
+            );
+            this.sendToClient(grabClient.id, packet);
+            this.addLog(`Grabbed Key${isPress ? 'Press' : 'Release'} keycode=${keycode} ('${label}') -> 0x${grabWin.id.toString(16)}`, 'x11');
+            return;
+          }
         }
       } else {
         this.keyboardGrab = null;
@@ -1749,20 +2295,20 @@ export class X11Server implements IX11ServerContext {
     }
 
     const mask = isPress ? EVENT_MASKS.KeyPress : EVENT_MASKS.KeyRelease;
+    const selectsCore = (w: X11Window) => ((w.allEventMasks | w.eventMask) & mask) !== 0;
+    const selectsMask = (w: X11Window) => selectsCore(w) || this.hasXI2EventMask(w, xiEvtype, 3);
     const top = this.getTopLevelWindow(targetWin);
 
-    // 1. If targetWin itself selects mask, use it directly (e.g. focused child widget like VT100 in xterm)
     let eventWin: X11Window | null = null;
-    if (targetWin.eventMask & mask) {
+    if (selectsMask(targetWin)) {
       eventWin = targetWin;
     }
 
-    // 2. If pointer is currently over a descendant of top, check from that child upwards
     if (!eventWin) {
       const underPointer = this.findDeepestChildAt(top, this.rootPointerX, this.rootPointerY);
       let cur: X11Window | null = underPointer;
       while (cur && cur.id !== 0 && cur.id !== this.rootWindowId) {
-        if (cur.eventMask & mask) {
+        if (selectsMask(cur)) {
           eventWin = cur;
           break;
         }
@@ -1771,53 +2317,200 @@ export class X11Server implements IX11ServerContext {
       }
     }
 
-    // 3. Look for any mapped descendant of top that selects the mask
     if (!eventWin) {
-      eventWin = this.findChildWithMask(top, mask);
+      const findDescendant = (w: X11Window): X11Window | null => {
+        if (selectsMask(w)) return w;
+        for (const cid of w.children) {
+          const child = this.windows.get(cid);
+          if (child && child.mapped) {
+            const found = findDescendant(child);
+            if (found) return found;
+          }
+        }
+        return null;
+      };
+      eventWin = findDescendant(top);
     }
 
-    // 4. If top itself selects the mask
-    if (!eventWin && (top.eventMask & mask)) {
+    if (!eventWin && selectsMask(top)) {
       eventWin = top;
     }
 
-    // 5. Fallback to targetWin
+    // Do not send unsolicited KeyRelease to windows that never selected KeyRelease
     if (!eventWin) {
+      if (!isPress) return;
       eventWin = targetWin;
     }
 
-    let state = 0;
-    if (e.shiftKey) state |= 0x01;
-    if (e.ctrlKey) state |= 0x04;
-    if (e.altKey) state |= 0x08;
-    if (e.metaKey) state |= 0x40;
+    const eventOrigin = this.getWindowRootOrigin(eventWin);
+    const winRelX = rootX - eventOrigin.x;
+    const winRelY = rootY - eventOrigin.y;
 
-    const client = this.clients.get(eventWin.clientId);
-    if (client) {
-      const time = performance.now() >>> 0;
-      const eventOrigin = this.getWindowRootOrigin(eventWin);
-      const rootX = Math.round(this.rootPointerX);
-      const rootY = Math.round(this.rootPointerY);
-      const winRelX = rootX - eventOrigin.x;
-      const winRelY = rootY - eventOrigin.y;
-
-      const packet = serializeKeyEvent(
-        isPress,
-        keycode,
-        client.sequenceNumber,
-        time,
-        this.rootWindowId,
-        eventWin.id,
-        0,
-        rootX,
-        rootY,
-        winRelX,
-        winRelY,
-        state
-      );
-      this.sendToClient(client.id, packet);
+    const xiClients = this.getXI2ClientsForEvent(eventWin, xiEvtype, 3);
+    const sentXI2 = new Set<number>();
+    for (const cid of xiClients) {
+      const client = this.clients.get(cid);
+      if (client) {
+        this.sendToClient(
+          cid,
+          serializeXIDeviceEvent(
+            xiEvtype,
+            3,
+            client.sequenceNumber,
+            time,
+            keycode,
+            this.rootWindowId,
+            eventWin.id,
+            0,
+            rootX,
+            rootY,
+            winRelX,
+            winRelY,
+            state,
+            client.byteOrder !== 'big'
+          )
+        );
+        sentXI2.add(cid);
+      }
     }
-    this.addLog(`Key${isPress ? 'Press' : 'Release'} keycode=${keycode} ('${e.key}') -> 0x${eventWin.id.toString(16)}`, 'x11');
+
+    if (selectsCore(eventWin)) {
+      this.sendEventToMask(
+        eventWin,
+        mask,
+        (seq) =>
+          serializeKeyEvent(
+            isPress,
+            keycode,
+            seq,
+            time,
+            this.rootWindowId,
+            eventWin!.id,
+            0,
+            rootX,
+            rootY,
+            winRelX,
+            winRelY,
+            state
+          ),
+        sentXI2
+      );
+    } else if (sentXI2.size === 0) {
+      const client = this.clients.get(eventWin.clientId);
+      if (client) {
+        this.sendToClient(
+          client.id,
+          serializeKeyEvent(
+            isPress,
+            keycode,
+            client.sequenceNumber,
+            time,
+            this.rootWindowId,
+            eventWin.id,
+            0,
+            rootX,
+            rootY,
+            winRelX,
+            winRelY,
+            state
+          )
+        );
+      }
+    }
+    this.addLog(`${sentXI2.size > 0 ? 'XI_' : ''}Key${isPress ? 'Press' : 'Release'} keycode=${keycode} ('${label}') -> 0x${eventWin.id.toString(16)}`, 'x11');
+  }
+
+  public releaseAllKeys() {
+    if (this.pressedKeycodes.size === 0) return;
+    const winId = this.keyboardGrab?.grabWindowId || this.inputFocusWindowId || this.activeWindowId || 0;
+    const held = Array.from(this.pressedKeycodes);
+    for (const kc of held) {
+      const preState = this.getKeyboardModifierState() | (this.pointerButtons & 0x1f00);
+      this.pressedKeycodes.delete(kc);
+      this.dispatchKeyPacket(winId, kc, false, preState, 'blur-release');
+    }
+    this.activeDomCodeToKeycode.clear();
+  }
+
+  public handleKeyEvent(windowId: XID, e: KeyboardEvent, isPress: boolean) {
+    let keycode = 0;
+    let shiftOverride: boolean | undefined;
+
+    if (isPress) {
+      const resolved = resolveDomKeyEvent(e);
+      keycode = resolved.code;
+      shiftOverride = resolved.shiftOverride;
+      if (keycode && resolved.mappingChanged) {
+        this.broadcastMappingNotify(keycode, 1);
+      }
+      if (keycode && e.code) {
+        this.activeDomCodeToKeycode.set(e.code, keycode);
+      }
+    } else {
+      if (e.code && this.activeDomCodeToKeycode.has(e.code)) {
+        keycode = this.activeDomCodeToKeycode.get(e.code)!;
+        this.activeDomCodeToKeycode.delete(e.code);
+      } else {
+        keycode = domEventToKeycode(e);
+      }
+    }
+    if (!keycode) return;
+
+    const isModKey = MODIFIER_KEYCODES.has(keycode);
+    const isLockKey = keycode === 66 || keycode === 77;
+
+    // Sync CapsLock/NumLock state on non-lock keys before building the pre-event mask
+    if (!isLockKey && typeof e.getModifierState === 'function') {
+      if (e.getModifierState('CapsLock')) this.lockedModifiers |= 0x02;
+      else this.lockedModifiers &= ~0x02;
+      if (e.getModifierState('NumLock')) this.lockedModifiers |= 0x10;
+      else this.lockedModifiers &= ~0x10;
+    }
+
+    // X11 protocol requires event.state to reflect modifier bits BEFORE this key transition
+    let state = this.getKeyboardModifierState() | (this.pointerButtons & 0x1f00);
+
+    if (!isModKey) {
+      // Fallback to DOM flags in case a modifier was pressed before page focus
+      if (e.shiftKey) state |= 0x01;
+      if (e.ctrlKey) state |= 0x04;
+      if (e.altKey) state |= 0x08;
+      if (e.metaKey) state |= 0x40;
+
+      if (shiftOverride !== undefined) {
+        const def = KEYCODE_MAP.get(keycode);
+        const isAlpha = Boolean(def && def.keysym >= 0x61 && def.keysym <= 0x7a);
+        if (isAlpha) {
+          const effShift = Boolean(state & 0x01) !== Boolean(state & 0x02);
+          if (effShift !== shiftOverride) {
+            if (shiftOverride) state |= 0x01;
+            else state &= ~0x01;
+          }
+        } else {
+          if (shiftOverride) state |= 0x01;
+          else state &= ~0x01;
+        }
+      }
+    }
+
+    // Update tracked key/lock state AFTER computing pre-event state
+    if (isPress) {
+      this.pressedKeycodes.add(keycode);
+      if (isLockKey) {
+        const bit = keycode === 66 ? 0x02 : 0x10;
+        if (typeof e.getModifierState === 'function') {
+          const lockName = keycode === 66 ? 'CapsLock' : 'NumLock';
+          if (e.getModifierState(lockName)) this.lockedModifiers |= bit;
+          else this.lockedModifiers &= ~bit;
+        } else {
+          this.lockedModifiers ^= bit;
+        }
+      }
+    } else {
+      this.pressedKeycodes.delete(keycode);
+    }
+
+    this.dispatchKeyPacket(windowId, keycode, isPress, state, e.key || '');
   }
 
   public focusWindow(windowId: XID) {
@@ -1825,6 +2518,14 @@ export class X11Server implements IX11ServerContext {
     if (!newWin || newWin.overrideRedirect) return;
 
     const oldWinId = this.activeWindowId;
+    if (oldWinId === windowId && this.inputFocusWindowId !== null) {
+      if ((newWin.zIndex || 0) < this.nextZIndex) {
+        newWin.zIndex = ++this.nextZIndex;
+        this.windows = new Map(this.windows);
+      }
+      return;
+    }
+
     const oldWin = oldWinId ? this.windows.get(oldWinId) : null;
 
     this.activeWindowId = windowId;
@@ -1846,27 +2547,33 @@ export class X11Server implements IX11ServerContext {
       this.notifyPropertyChange(rootWin, netActiveWindowAtom, 0);
     }
 
-    if (oldWin && oldWin.id !== windowId) {
-      const oldFocusTarget = (oldWin.eventMask & EVENT_MASKS.FocusChange)
-        ? oldWin
-        : this.findChildWithMask(oldWin, EVENT_MASKS.FocusChange);
-      if (oldFocusTarget) {
-        const oldClient = this.clients.get(oldFocusTarget.clientId);
-        if (oldClient) {
-          this.sendToClient(oldClient.id, serializeFocusEvent(false, oldClient.sequenceNumber, oldFocusTarget.id));
+    const wantsFocus = (w: X11Window) =>
+      ((w.allEventMasks | w.eventMask) & EVENT_MASKS.FocusChange) !== 0 ||
+      this.hasXI2EventMask(w, XI2_EVENTS.FocusIn, 3) ||
+      this.hasXI2EventMask(w, XI2_EVENTS.FocusOut, 3);
+    const findFocusTarget = (root: X11Window): X11Window | null => {
+      if (wantsFocus(root)) return root;
+      for (const cid of root.children) {
+        const child = this.windows.get(cid);
+        if (child && child.mapped) {
+          const found = findFocusTarget(child);
+          if (found) return found;
         }
+      }
+      return null;
+    };
+
+    if (oldWin && oldWin.id !== windowId) {
+      const oldFocusTarget = findFocusTarget(oldWin);
+      if (oldFocusTarget) {
+        this.sendFocusEvent(oldFocusTarget, false);
       }
     }
 
-    const newFocusTarget = (newWin.eventMask & EVENT_MASKS.FocusChange)
-      ? newWin
-      : this.findChildWithMask(newWin, EVENT_MASKS.FocusChange);
+    const newFocusTarget = findFocusTarget(newWin);
     if (newFocusTarget) {
       this.inputFocusWindowId = newFocusTarget.id;
-      const newClient = this.clients.get(newFocusTarget.clientId);
-      if (newClient) {
-        this.sendToClient(newClient.id, serializeFocusEvent(true, newClient.sequenceNumber, newFocusTarget.id));
-      }
+      this.sendFocusEvent(newFocusTarget, true);
     }
 
     // WM_TAKE_FOCUS protocol

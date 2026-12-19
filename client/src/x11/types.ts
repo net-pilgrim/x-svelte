@@ -77,6 +77,7 @@ export interface X11Window {
   eventMask: number;
   allEventMasks: number;
   clientEventMasks: Map<number, number>;
+  xi2EventMasks?: Map<number, Map<number, number>>; // clientId -> (deviceId -> 32-bit XI2 evtype bitmask)
   properties: Map<number, X11Property>;
   title: string;
   canvas: HTMLCanvasElement;
@@ -114,6 +115,8 @@ export interface PointerGrab {
   pointerMode: number;
   keyboardMode: number;
   time: number;
+  isXI2?: boolean;
+  xiEventMask?: number;
 }
 
 export interface KeyboardGrab {
@@ -123,4 +126,6 @@ export interface KeyboardGrab {
   pointerMode: number;
   keyboardMode: number;
   time: number;
+  isXI2?: boolean;
+  xiEventMask?: number;
 }

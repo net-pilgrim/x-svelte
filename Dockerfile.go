@@ -21,7 +21,7 @@ RUN npm run build
 FROM golang:1.23-bookworm AS server-builder
 WORKDIR /app/server/go
 COPY server/go/ ./
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /app/x11-bridge main.go
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /app/x11-bridge .
 
 # ==============================================================================
 # Stage 3: Runtime Container with X11, Wine, Web & WebSocket Bridge

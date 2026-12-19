@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/flate"
 	"crypto/rand"
 	"encoding/binary"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -37,7 +39,9 @@ const (
 	MsgRestore     byte = 6
 	MsgWalFrame    byte = 7
 	MsgRestoreDone byte = 8
+	MsgZstd        byte = 9
 
+	zstdMinBytes      = 128
 	sessionCookieName = "x_svelte_sid"
 	maxWalBytes             = 32 * 1024 * 1024
 	maxInFlightUnackedBytes = 2 * 1024 * 1024
@@ -174,6 +178,57 @@ var upgrader = websocket.Upgrader{
 	EnableCompression: true,
 }
 
+var upgraderZstd = websocket.Upgrader{
+	CheckOrigin:       checkOrigin,
+	EnableCompression: false,
+}
+
+var zstdEncoder *zstd.Encoder
+
+func init() {
+	var err error
+	zstdEncoder, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	if err != nil {
+		panic(fmt.Sprintf("zstd encoder init: %v", err))
+	}
+}
+
+func encodeZstdFrame(data []byte) []byte {
+	if len(data) < zstdMinBytes {
+		return data
+	}
+	dst := make([]byte, 1, 1+len(data)/2)
+	dst[0] = MsgZstd
+	dst = zstdEncoder.EncodeAll(data, dst)
+	if len(dst) < len(data) {
+		return dst
+	}
+	return data
+}
+
+func decodeZstd(src []byte) ([]byte, error) {
+	dec, err := zstd.NewReader(bytes.NewReader(src), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxWsMessageBytes))
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	out, err := io.ReadAll(io.LimitReader(dec, maxWsMessageBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > maxWsMessageBytes {
+		return nil, fmt.Errorf("zstd payload exceeds %d bytes", maxWsMessageBytes)
+	}
+	return out, nil
+}
+
+func writeWSFrame(conn *websocket.Conn, useZstd bool, data []byte) error {
+	if useZstd {
+		data = encodeZstdFrame(data)
+	}
+	return conn.WriteMessage(websocket.BinaryMessage, data)
+}
+
 func (h *Hub) resetSessionLocked(preserveOwner bool) {
 	for id, xConn := range h.x11Clients {
 		delete(h.x11Clients, id)
@@ -182,6 +237,7 @@ func (h *Hub) resetSessionLocked(preserveOwner bool) {
 	h.wal = nil
 	h.walBytes = 0
 	h.checkpointData = nil
+	printerStore.clear()
 	if preserveOwner {
 		h.checkpointSeq = h.walSeq
 		h.lastAckedWalSeq = h.walSeq
@@ -194,7 +250,7 @@ func (h *Hub) resetSessionLocked(preserveOwner bool) {
 	h.walCond.Broadcast()
 }
 
-func (h *Hub) registerBrowser(conn *websocket.Conn, sessionID string) error {
+func (h *Hub) registerBrowser(conn *websocket.Conn, sessionID string, useZstd bool) error {
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 
@@ -245,7 +301,7 @@ func (h *Hub) registerBrowser(conn *websocket.Conn, sessionID string) error {
 		binary.BigEndian.PutUint64(restorePkt[1:9], cpSeq)
 		binary.BigEndian.PutUint64(restorePkt[9:17], ackSeq)
 		copy(restorePkt[17:], cpData)
-		if err := conn.WriteMessage(websocket.BinaryMessage, restorePkt); err != nil {
+		if err := writeWSFrame(conn, useZstd, restorePkt); err != nil {
 			_ = conn.Close()
 			return err
 		}
@@ -255,7 +311,7 @@ func (h *Hub) registerBrowser(conn *websocket.Conn, sessionID string) error {
 			walPkt[0] = MsgWalFrame
 			binary.BigEndian.PutUint64(walPkt[1:9], e.seq)
 			copy(walPkt[9:], e.data)
-			if err := conn.WriteMessage(websocket.BinaryMessage, walPkt); err != nil {
+			if err := writeWSFrame(conn, useZstd, walPkt); err != nil {
 				_ = conn.Close()
 				return err
 			}
@@ -264,17 +320,17 @@ func (h *Hub) registerBrowser(conn *websocket.Conn, sessionID string) error {
 		donePkt := make([]byte, 1+8)
 		donePkt[0] = MsgRestoreDone
 		binary.BigEndian.PutUint64(donePkt[1:9], curSeq)
-		if err := conn.WriteMessage(websocket.BinaryMessage, donePkt); err != nil {
+		if err := writeWSFrame(conn, useZstd, donePkt); err != nil {
 			_ = conn.Close()
 			return err
 		}
 
 		h.mu.Lock()
-		h.browserConns[conn] = true
+		h.browserConns[conn] = useZstd
 		h.walCond.Broadcast()
 		h.mu.Unlock()
-		log.Printf("[Hub] Restored session for browser (cpSeq=%d, ackSeq=%d, walReplay=%d, clients=%d)",
-			cpSeq, ackSeq, len(replay), len(h.x11Clients))
+		log.Printf("[Hub] Restored session for browser (cpSeq=%d, ackSeq=%d, walReplay=%d, clients=%d, zstd=%t)",
+			cpSeq, ackSeq, len(replay), len(h.x11Clients), useZstd)
 		return nil
 	}
 
@@ -286,10 +342,10 @@ func (h *Hub) registerBrowser(conn *websocket.Conn, sessionID string) error {
 	if sessionID != "" {
 		h.ownerSessionID = sessionID
 	}
-	h.browserConns[conn] = true
+	h.browserConns[conn] = useZstd
 	h.walCond.Broadcast()
 	h.mu.Unlock()
-	log.Printf("[Hub] Active browser session connected (single-session enforced)")
+	log.Printf("[Hub] Active browser session connected (single-session enforced, zstd=%t)", useZstd)
 	return nil
 }
 
@@ -390,18 +446,60 @@ func (h *Hub) recordAndBroadcast(clientID uint32, data []byte, allowBackpressure
 		}
 	}
 
-	conns := make([]*websocket.Conn, 0, len(h.browserConns))
-	for conn := range h.browserConns {
-		conns = append(conns, conn)
+	type browserTarget struct {
+		conn    *websocket.Conn
+		useZstd bool
+	}
+	conns := make([]browserTarget, 0, len(h.browserConns))
+	for conn, useZstd := range h.browserConns {
+		conns = append(conns, browserTarget{conn: conn, useZstd: useZstd})
 	}
 	h.mu.Unlock()
 
-	for _, conn := range conns {
-		_ = conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
-		err := conn.WriteMessage(websocket.BinaryMessage, data)
+	for _, t := range conns {
+		_ = t.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+		err := writeWSFrame(t.conn, t.useZstd, data)
 		if err != nil {
 			log.Printf("[Hub] Error writing to browser (closing slow/dead socket): %v", err)
-			_ = conn.Close()
+			_ = t.conn.Close()
+		}
+	}
+}
+
+func (h *Hub) hasZstdBrowser() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if len(h.browserConns) == 0 {
+		return false
+	}
+	for _, useZstd := range h.browserConns {
+		if !useZstd {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *Hub) broadcastEphemeral(data []byte) {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+
+	type browserTarget struct {
+		conn    *websocket.Conn
+		useZstd bool
+	}
+	h.mu.RLock()
+	conns := make([]browserTarget, 0, len(h.browserConns))
+	for conn, useZstd := range h.browserConns {
+		conns = append(conns, browserTarget{conn: conn, useZstd: useZstd})
+	}
+	h.mu.RUnlock()
+
+	for _, t := range conns {
+		_ = t.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+		if err := writeWSFrame(t.conn, t.useZstd, data); err != nil {
+			log.Printf("[Hub] Error writing ephemeral frame to browser: %v", err)
+			_ = t.conn.Close()
 		}
 	}
 }
@@ -564,7 +662,7 @@ func handleX11Connection(conn net.Conn) {
 	clientID := hub.registerX11Client(conn)
 	defer hub.unregisterX11Client(clientID)
 
-	var swapDetector x11SwapDetector
+	proc := newX11StreamProcessor(clientID)
 	var lastSwapAt time.Time
 	smallBufApplied := false
 
@@ -572,15 +670,16 @@ func handleX11Connection(conn net.Conn) {
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
-			// Frame: [1 byte type = 2][4 bytes id][n bytes data]
-			packet := make([]byte, 5+n)
-			packet[0] = MsgData
-			binary.BigEndian.PutUint32(packet[1:5], clientID)
-			copy(packet[5:], buf[:n])
-			hub.recordAndBroadcast(clientID, packet, true)
+			sawSwap := false
+			proc.feed(buf[:n], hub.hasZstdBrowser(), func(frame []byte, isSwap bool) {
+				if isSwap {
+					sawSwap = true
+				}
+				hub.recordAndBroadcast(clientID, frame, true)
+			})
 
 			// Pace uncapped indirect GLX SwapBuffers loops to ~60Hz so motion stays smooth and CPU stays low
-			if swapDetector.feed(buf[:n]) {
+			if sawSwap {
 				if !smallBufApplied {
 					smallBufApplied = true
 					if uc, ok := conn.(*net.UnixConn); ok {
@@ -609,19 +708,26 @@ func handleX11Connection(conn net.Conn) {
 
 func handleWS(w http.ResponseWriter, r *http.Request) {
 	sessionID := readSessionCookie(r)
-	ws, err := upgrader.Upgrade(w, r, nil)
+	useZstd := strings.EqualFold(r.URL.Query().Get("compress"), "zstd")
+	up := upgrader
+	if useZstd {
+		up = upgraderZstd
+	}
+	ws, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("[WS] Upgrade error: %v", err)
 		return
 	}
 	ws.SetReadLimit(maxWsMessageBytes)
-	ws.EnableWriteCompression(true)
-	_ = ws.SetCompressionLevel(flate.BestSpeed)
+	if !useZstd {
+		ws.EnableWriteCompression(true)
+		_ = ws.SetCompressionLevel(flate.BestSpeed)
+	}
 	_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
 	ws.SetPongHandler(func(string) error {
 		return ws.SetReadDeadline(time.Now().Add(wsPongWait))
 	})
-	if err := hub.registerBrowser(ws, sessionID); err != nil {
+	if err := hub.registerBrowser(ws, sessionID, useZstd); err != nil {
 		log.Printf("[WS] Session rejected: %v", err)
 		return
 	}
@@ -654,7 +760,18 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			break
 		}
-		if msgType != websocket.BinaryMessage || len(data) < 5 {
+		if msgType != websocket.BinaryMessage || len(data) < 2 {
+			continue
+		}
+		if data[0] == MsgZstd {
+			decoded, err := decodeZstd(data[1:])
+			if err != nil {
+				log.Printf("[WS] Invalid zstd frame: %v", err)
+				continue
+			}
+			data = decoded
+		}
+		if len(data) < 5 {
 			continue
 		}
 
@@ -683,7 +800,7 @@ var (
 	launchedCmds   []*exec.Cmd
 )
 
-func handleLaunch(displayNum int) http.HandlerFunc {
+func handleLaunch(displayNum int, ippPort int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !checkSameOriginAPI(r) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
@@ -774,6 +891,9 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 			fmt.Sprintf("DISPLAY=:%d", displayNum),
 			"WINEDEBUG=-all",
 		)
+		if ippPort > 0 {
+			cmdEnv = append(cmdEnv, fmt.Sprintf("CUPS_SERVER=127.0.0.1:%d", ippPort))
+		}
 		if app == "glxgears" {
 			// Offload legacy GL 1.x apps to browser WebGL2 via Indirect GLX
 			cmdEnv = append(cmdEnv, "LIBGL_ALWAYS_INDIRECT=1")
@@ -1097,6 +1217,7 @@ func main() {
 	bindAddr := flag.String("bind", defaultBind, "Bind address for X11 TCP and HTTP/WebSocket servers")
 	wsPort := flag.Int("ws-port", 6080, "HTTP/WebSocket port")
 	displayNum := flag.Int("display", 10, "X11 display number (port 6000 + display)")
+	ippPort := flag.Int("ipp-port", 6631, "Virtual IPP PDF printer port (0 to disable)")
 	staticDir := flag.String("static", "../../client/dist", "Path to client static files")
 	filesDirFlag := flag.String("files-dir", os.Getenv("X_SVELTE_FILES_DIR"), "Root directory for browser file upload/download (default: ~/files)")
 	allowedOriginsFlag := flag.String("allowed-origins", os.Getenv("X_SVELTE_ALLOWED_ORIGINS"), "Comma-separated extra allowed Origins for WebSocket/API")
@@ -1207,7 +1328,7 @@ func main() {
 		fmt.Fprintf(w, `{"session_ready":%t,"has_active_session":%t,"x11_clients":%d,"checkpoint_seq":%d,"wal_entries":%d}`+"\n",
 			sid != "", hasActive, x11Count, cpSeq, walLen)
 	})
-	mux.HandleFunc("/api/launch", handleLaunch(*displayNum))
+	mux.HandleFunc("/api/launch", handleLaunch(*displayNum, *ippPort))
 	mux.HandleFunc("/api/kill-all", func(w http.ResponseWriter, r *http.Request) {
 		if !checkSameOriginAPI(r) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
@@ -1255,6 +1376,11 @@ func main() {
 			*displayNum, len(hub.browserConns), len(hub.x11Clients), hub.checkpointSeq, hub.walBytes)
 	})
 	registerFileRoutes(mux, filesRoot)
+	registerPrintRoutes(mux)
+
+	if *ippPort > 0 {
+		startIPPServer(fmt.Sprintf("%s:%d", *bindAddr, *ippPort))
+	}
 
 	// Static file handler (ensures persistent HttpOnly session cookie on page load)
 	if stat, err := os.Stat(*staticDir); err == nil && stat.IsDir() {
@@ -1263,6 +1389,11 @@ func main() {
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 				ensureSessionCookie(w, r)
+			} else if r.URL.Path == "/manifest.webmanifest" {
+				w.Header().Set("Content-Type", "application/manifest+json")
+			} else if r.URL.Path == "/sw.js" {
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("Service-Worker-Allowed", "/")
 			}
 			fs.ServeHTTP(w, r)
 		})
