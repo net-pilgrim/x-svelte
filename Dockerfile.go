@@ -63,7 +63,9 @@ RUN dpkg --add-architecture i386 && \
     && rm -rf /var/lib/apt/lists/*
 
 # Pre-initialize Wine prefix so first launch is instant and prompt-free
-RUN WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init || true
+# Wait for wineserver to flush system.reg/user.reg before Docker ends the RUN layer
+RUN DISPLAY= WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init && \
+    DISPLAY= wineserver -w
 
 WORKDIR /app
 

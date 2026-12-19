@@ -81,8 +81,10 @@ ENV WINEPREFIX=/home/appuser/.wine
 ENV PATH="/opt/wine-devel/bin:/usr/games:${PATH}"
 
 # Pre-initialize Wine prefix as appuser so first launch is instant and prompt-free
+# Wait for wineserver to flush system.reg/user.reg before Docker ends the RUN layer
 USER appuser
-RUN WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init || true
+RUN DISPLAY= WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init && \
+    DISPLAY= wineserver -w
 
 USER root
 WORKDIR /app

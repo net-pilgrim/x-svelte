@@ -9,7 +9,8 @@ rm -f /tmp/.X11-unix/X10 2>/dev/null || true
 # Ensure Wine environment is ready if not pre-initialized
 if [ ! -d "${WINEPREFIX:-$HOME/.wine}" ]; then
   echo "[entrypoint] Initializing Wine prefix in ${WINEPREFIX:-$HOME/.wine}..."
-  WINEDLLOVERRIDES="mscoree,mshtml=" wineboot -i >/dev/null 2>&1 || true
+  DISPLAY= WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init >/dev/null 2>&1 || true
+  DISPLAY= wineserver -w >/dev/null 2>&1 || true
 fi
 
 # Ensure shared transfer directory exists and map Wine's Documents folder to it when empty

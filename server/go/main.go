@@ -705,6 +705,9 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 			} else {
 				tkScript = "/home/dsv/work/x-svelte/scripts/tk_demo.tcl"
 			}
+			if abs, err := filepath.Abs(tkScript); err == nil {
+				tkScript = abs
+			}
 		}
 
 		// Security: only allow safe known demo binaries or simple args
@@ -761,7 +764,12 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 			}
 		}
 
+		homeDir, _ := os.UserHomeDir()
+
 		cmd := exec.Command(args[0], args[1:]...)
+		if homeDir != "" {
+			cmd.Dir = homeDir
+		}
 		cmdEnv := append(os.Environ(),
 			fmt.Sprintf("DISPLAY=:%d", displayNum),
 			"WINEDEBUG=-all",
@@ -771,7 +779,7 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 			cmdEnv = append(cmdEnv, "LIBGL_ALWAYS_INDIRECT=1")
 		}
 		if os.Getenv("WINEPREFIX") == "" {
-			if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+			if homeDir != "" {
 				cmdEnv = append(cmdEnv, "WINEPREFIX="+filepath.Join(homeDir, ".wine"))
 			} else {
 				cmdEnv = append(cmdEnv, "WINEPREFIX=/tmp/.wine")
@@ -779,7 +787,7 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 		}
 		// Include local bin paths if present
 		extraPaths := []string{"/opt/wine-devel/bin", "/usr/games", "/app/bin"}
-		if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		if homeDir != "" {
 			extraPaths = append([]string{filepath.Join(homeDir, ".local/bin")}, extraPaths...)
 		}
 		currentPath := os.Getenv("PATH")
@@ -791,7 +799,7 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 		cmdEnv = append(cmdEnv, "PATH="+currentPath)
 
 		// Set library paths if available
-		if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		if homeDir != "" {
 			localLib := filepath.Join(homeDir, ".local/lib")
 			if fi, err := os.Stat(localLib); err == nil && fi.IsDir() {
 				cmdEnv = append(cmdEnv, "LD_LIBRARY_PATH="+localLib+":"+os.Getenv("LD_LIBRARY_PATH"))
