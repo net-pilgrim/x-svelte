@@ -47,84 +47,18 @@ export interface X11Pixmap {
   ctx: CanvasRenderingContext2D;
 }
 
-export type SVGNode =
-  | {
-      id: number;
-      type: 'rect';
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-      fill?: string;
-      stroke?: string;
-      strokeWidth?: number;
-      rx?: number;
-      ry?: number;
-      key?: string;
-    }
-  | {
-      id: number;
-      type: 'ellipse';
-      cx: number;
-      cy: number;
-      rx: number;
-      ry: number;
-      fill?: string;
-      stroke?: string;
-      strokeWidth?: number;
-      key?: string;
-    }
-  | {
-      id: number;
-      type: 'path';
-      d: string;
-      fill?: string;
-      stroke?: string;
-      strokeWidth?: number;
-      key?: string;
-    }
-  | {
-      id: number;
-      type: 'segment';
-      x1: number;
-      y1: number;
-      x2: number;
-      y2: number;
-      stroke: string;
-      strokeWidth: number;
-      key?: string;
-    }
-  | {
-      id: number;
-      type: 'polyline';
-      points: string;
-      fill?: string;
-      stroke: string;
-      strokeWidth: number;
-      key?: string;
-    }
-  | {
-      id: number;
-      type: 'text';
-      x: number;
-      y: number;
-      text: string;
-      fill: string;
-      fontSize: string;
-      fontFamily: string;
-      key?: string;
-      bgBox?: { x: number; y: number; width: number; height: number; fill: string };
-    }
-  | {
-      id: number;
-      type: 'image';
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-      href: string;
-      key?: string;
-    };
+export interface X11Font {
+  id: XID;
+  name: string;
+  cssFont: string;
+  sizePx: number;
+  charWidth: number;
+  ascent: number;
+  descent: number;
+  bold: boolean;
+  italic: boolean;
+  monospace: boolean;
+}
 
 export interface X11Window {
   id: XID;
@@ -151,13 +85,13 @@ export interface X11Window {
   overrideRedirect?: boolean;
   shaped?: boolean;
   shapeMask?: number;
+  shapeMaskCanvas?: HTMLCanvasElement;
   minimized?: boolean;
   maximized?: boolean;
   prevBounds?: { x: number; y: number; width: number; height: number };
   supportsWmDelete?: boolean;
   supportsWmTakeFocus?: boolean;
   zIndex?: number;
-  svgNodes: SVGNode[];
 }
 
 export interface X11ClientConnection {

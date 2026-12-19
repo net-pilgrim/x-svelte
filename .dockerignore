@@ -7,9 +7,7 @@ node_modules
 client/node_modules
 client/dist
 
-# Go / Zig build caches and binaries
-server/zig/.zig-cache
-server/zig/zig-out
+# Go build caches and binaries
 server/go/x11-bridge
 x11-bridge
 

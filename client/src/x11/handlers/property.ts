@@ -91,10 +91,14 @@ export const handleChangeProperty = createHandler(
           win.properties.set(propertyAtom, prop);
           server.notifyPropertyChange(win, propertyAtom, 0);
 
-          // Check if virtual clipboard window received data copied from an app
+          // Check if virtual clipboard window received data copied from an app (supports text, PNG, and INCR)
           if (wid === server.clipboardWindowId) {
-            const text = new TextDecoder('utf-8').decode(finalData);
-            server.onAppCopiedText(text);
+            if (server.handleClipboardPropertyChange) {
+              server.handleClipboardPropertyChange(client.id, propertyAtom, typeAtom, finalData);
+            } else {
+              const text = new TextDecoder('utf-8').decode(finalData);
+              server.onAppCopiedText(text);
+            }
           }
 
           // Check if WM_NAME or _NET_WM_NAME

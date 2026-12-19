@@ -1,5 +1,13 @@
-import { createDefaultOpcodeRegistry, OpcodeRegistry, type IX11ServerContext, type X11RequestContext } from './handlers';
-import type { XID, X11Window, X11GC, X11Pixmap, X11Colormap, X11Property, X11ClientConnection, PointerGrab, KeyboardGrab } from './types';
+import {
+  createDefaultOpcodeRegistry,
+  OpcodeRegistry,
+  exportRenderState,
+  importRenderState,
+  type IX11ServerContext,
+  type X11RequestContext,
+  type SerializedRenderState,
+} from './handlers';
+import type { XID, X11Window, X11GC, X11Pixmap, X11Colormap, X11Property, X11Font, X11ClientConnection, PointerGrab, KeyboardGrab } from './types';
 import { BinaryReader, BinaryWriter } from './buffer';
 import {
   OPCODES,
@@ -42,17 +50,6 @@ import {
   renderPolyText8,
   renderPutImage,
 } from './render';
-import {
-  svgClearArea,
-  svgPolyFillRectangle,
-  svgPolyRectangle,
-  svgPolySegment,
-  svgPolyLine,
-  svgPolyArc,
-  svgPolyFillArc,
-  svgPolyText8,
-  svgImageText8,
-} from './svg';
 
 export class X11Server implements IX11ServerContext {
   private opcodeRegistry: OpcodeRegistry = createDefaultOpcodeRegistry();
@@ -67,28 +64,30 @@ export class X11Server implements IX11ServerContext {
   public connected = $state<boolean>(false);
   public sessionSuperseded = $state<boolean>(false);
   public logEntries = $state<Array<{ id: number; time: string; msg: string; type: string }>>([]);
-  public rendererMode = $state<'canvas' | 'svg'>('canvas');
   public pointerGrab = $state<PointerGrab | null>(null);
   public keyboardGrab = $state<KeyboardGrab | null>(null);
-
-  public toggleRendererMode() {
-    this.rendererMode = this.rendererMode === 'canvas' ? 'svg' : 'canvas';
-    this.addLog(`Switched renderer mode to ${this.rendererMode.toUpperCase()}`, 'info');
-  }
 
   // Internal resources
   public pixmaps = new Map<XID, X11Pixmap>();
   public graphicsContexts = new Map<XID, X11GC>();
   public colormaps = new Map<XID, X11Colormap>();
+  public fonts = new Map<XID, X11Font>();
   public atoms = new AtomTable();
   public clients = new Map<number, X11ClientConnection>();
   public selections = new Map<number, { owner: number; time: number }>();
+  public xiRawMotionClients = new Set<number>();
+  private _lastRawMotionAt = 0;
+  private _rawMotionTimer: ReturnType<typeof setTimeout> | null = null;
   public readonly clipboardWindowId = 0x00fffffe;
   public clipboardText = $state<string>('');
+  public clipboardImageUrl = $state<string | null>(null);
   public hostClipboardText = '';
+  public clipboardImageBytes: Uint8Array | null = null;
+  private clipboardIncr = new Map<number, { chunks: Uint8Array[]; typeAtom: number; totalBytes: number }>();
 
   public screenWidth = typeof window !== 'undefined' ? (window.innerWidth || 1920) : 1920;
   public screenHeight = typeof window !== 'undefined' ? (window.innerHeight || 1080) : 1080;
+  public dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
   public configTimestamp = Date.now();
   public randrEventMasks = new Map<number, number>();
 
@@ -114,8 +113,9 @@ export class X11Server implements IX11ServerContext {
   public broadcastRRScreenChangeNotify() {
     const now = Date.now() & 0xffffffff;
     const cfgTime = this.configTimestamp & 0xffffffff;
-    const widthMm = Math.round((this.screenWidth * 25.4) / 96);
-    const heightMm = Math.round((this.screenHeight * 25.4) / 96);
+    const dpi = 96 * (this.dpr || 1);
+    const widthMm = Math.round((this.screenWidth * 25.4) / dpi);
+    const heightMm = Math.round((this.screenHeight * 25.4) / dpi);
 
     for (const client of this.clients.values()) {
       // RandR RRScreenChangeNotify event (opcode 65)
@@ -166,8 +166,23 @@ export class X11Server implements IX11ServerContext {
   public geomSeq = $state(0);
   private logIdCounter = 0;
 
+  // WAL & Checkpoint persistence state (survives browser refresh & tab takeover)
+  private walSeq = 0n;
+  private lastAckedWalSeq = 0n;
+  private lastCheckpointedWalSeq = 0n;
+  private restoreLastAckedWalSeq = 0n;
+  private suppressOutbound = false;
+  private isRestoring = false;
+  private pendingWsFrames: Uint8Array[] = [];
+  private _checkpointTimer: ReturnType<typeof setInterval> | null = null;
+  private _lastCheckpointAt = 0;
+  private _ackTimer: ReturnType<typeof setTimeout> | null = null;
+  private _lifecycleBound = false;
+  private stateDirty = false;
+
   public notifyGeomChange() {
     this.geomSeq++;
+    this.stateDirty = true;
   }
 
   public getWindowRootOrigin(win: X11Window): { x: number; y: number } {
@@ -238,7 +253,41 @@ export class X11Server implements IX11ServerContext {
     return null;
   }
 
+  public applyShapeMask(win: X11Window | null | undefined) {
+    if (!win || !win.shaped || !win.shapeMaskCanvas || !win.ctx) return;
+    win.ctx.save();
+    win.ctx.globalCompositeOperation = 'destination-in';
+    win.ctx.drawImage(win.shapeMaskCanvas, 0, 0);
+    win.ctx.restore();
+  }
+
+  private emitRawMotion() {
+    if (this.xiRawMotionClients.size === 0) return;
+    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now()) >>> 0;
+    for (const cid of this.xiRawMotionClients) {
+      const client = this.clients.get(cid);
+      if (!client) continue;
+      const isLE = client.byteOrder !== 'big';
+      const w = new BinaryWriter(32, isLE);
+      w.writeCard8(35); // GenericEvent
+      w.writeCard8(OPCODES.XInput); // extension = 131
+      w.writeCard16(client.sequenceNumber);
+      w.writeCard32(0); // extra length = 0 (32-byte xXIRawEvent with valuators_len=0)
+      w.writeCard16(17); // XI_RawMotion
+      w.writeCard16(2); // deviceid = Master Pointer
+      w.writeCard32(now); // time
+      w.writeCard32(0); // detail
+      w.writeCard16(2); // sourceid = Master Pointer
+      w.writeCard16(0); // valuators_len
+      w.writeCard32(0); // flags
+      w.writeCard32(0); // pad2
+      this.sendToClient(cid, w.toUint8Array());
+    }
+  }
+
   public updateRootPointer(clientX: number, clientY: number, buttons?: number) {
+    const prevX = this.rootPointerX;
+    const prevY = this.rootPointerY;
     if (this.workspaceRect) {
       this.rootPointerX = Math.max(0, clientX - this.workspaceRect.left);
       this.rootPointerY = Math.max(0, clientY - this.workspaceRect.top);
@@ -252,6 +301,25 @@ export class X11Server implements IX11ServerContext {
       if (buttons & 4) mask |= 0x200; // Button2
       if (buttons & 2) mask |= 0x400; // Button3
       this.pointerButtons = mask;
+    }
+
+    if ((this.rootPointerX !== prevX || this.rootPointerY !== prevY) && this.xiRawMotionClients.size > 0) {
+      const now = Date.now();
+      const elapsed = now - this._lastRawMotionAt;
+      if (elapsed >= 16) {
+        this._lastRawMotionAt = now;
+        if (this._rawMotionTimer) {
+          clearTimeout(this._rawMotionTimer);
+          this._rawMotionTimer = null;
+        }
+        this.emitRawMotion();
+      } else if (!this._rawMotionTimer) {
+        this._rawMotionTimer = setTimeout(() => {
+          this._rawMotionTimer = null;
+          this._lastRawMotionAt = Date.now();
+          this.emitRawMotion();
+        }, 16 - elapsed);
+      }
     }
   }
 
@@ -276,10 +344,11 @@ export class X11Server implements IX11ServerContext {
     const ctx = canvas.getContext('2d')!;
 
     const rootProps = new Map<number, X11Property>();
+    const resourceMgrText = `${DEFAULT_RESOURCE_MANAGER}\nXft.dpi:\t${Math.round(96 * (this.dpr || 1))}\n`;
     rootProps.set(23, { // XA_RESOURCE_MANAGER
       type: 31, // XA_STRING
       format: 8,
-      data: new TextEncoder().encode(DEFAULT_RESOURCE_MANAGER),
+      data: new TextEncoder().encode(resourceMgrText),
     });
 
     const wmCheckWinId = 2;
@@ -375,7 +444,6 @@ export class X11Server implements IX11ServerContext {
       canvas,
       ctx,
       isTopLevel: false,
-      svgNodes: [],
     };
     this.windows.set(this.rootWindowId, root);
 
@@ -415,7 +483,6 @@ export class X11Server implements IX11ServerContext {
       canvas: wmCheckCanvas,
       ctx: wmCheckCanvas.getContext('2d')!,
       isTopLevel: false,
-      svgNodes: [],
     };
     this.windows.set(wmCheckWinId, wmCheckWin);
 
@@ -443,7 +510,6 @@ export class X11Server implements IX11ServerContext {
       canvas: clipCanvas,
       ctx: clipCanvas.getContext('2d')!,
       isTopLevel: false,
-      svgNodes: [],
     };
     this.windows.set(this.clipboardWindowId, clipWin);
   }
@@ -462,9 +528,12 @@ export class X11Server implements IX11ServerContext {
       return;
     }
 
-    const host = window.location.hostname || 'localhost';
-    const port = window.location.port === '5173' ? '6080' : window.location.port || '6080';
-    const url = wsUrl || `ws://${host}:${port}/ws`;
+    const proto = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const host = (typeof window !== 'undefined' && window.location.hostname) || 'localhost';
+    const rawPort = typeof window !== 'undefined' ? window.location.port : '6080';
+    const port = rawPort === '5173' ? '6080' : rawPort;
+    const portPart = port ? `:${port}` : '';
+    const url = wsUrl || `${proto}//${host}${portPart}/ws`;
 
     this.addLog(`Connecting to bridge WebSocket: ${url}`, 'info');
 
@@ -484,14 +553,35 @@ export class X11Server implements IX11ServerContext {
       }, 1000);
     }
 
+    if (typeof window !== 'undefined' && !this._checkpointTimer) {
+      this._checkpointTimer = setInterval(() => {
+        this.sendCheckpoint();
+      }, 3000);
+    }
+
+    if (typeof window !== 'undefined' && !this._lifecycleBound) {
+      this._lifecycleBound = true;
+      window.addEventListener('pagehide', () => this.flushSession());
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') this.flushSession();
+      });
+    }
+
     this.ws.onopen = () => {
       this.connected = true;
+      this.walSeq = 0n;
+      this.lastAckedWalSeq = 0n;
+      this.lastCheckpointedWalSeq = 0n;
+      this.restoreLastAckedWalSeq = 0n;
+      this.suppressOutbound = false;
+      this.isRestoring = false;
+      this.pendingWsFrames = [];
       this.addLog('Connected to X11 WebSocket bridge!', 'info');
     };
 
     this.ws.onclose = (event) => {
       this.connected = false;
-      if (event.code === 4001 || event.code === 1008) {
+      if (event.code === 4001 || event.code === 4003 || event.code === 1008) {
         this.sessionSuperseded = true;
         this.addLog(`Session closed (${event.code}: ${event.reason || 'superseded by another tab'}). Reconnect paused.`, 'warn');
         return;
@@ -517,25 +607,465 @@ export class X11Server implements IX11ServerContext {
       this._rxWindow += data.length;
       this._rxTotal += data.length;
 
-      const msgType = data[0];
-      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-      const clientId = view.getUint32(1, false); // Big endian client_id
-      const payload = data.subarray(5);
-
-      if (msgType === 1) {
-        // MSG_CLIENT_CONNECT
-        this.handleClientConnect(clientId);
-      } else if (msgType === 2) {
-        // MSG_CLIENT_DATA
-        this.handleClientData(clientId, payload);
-      } else if (msgType === 3) {
-        // MSG_CLIENT_DISCONNECT
-        this.handleClientDisconnect(clientId);
+      if (this.isRestoring) {
+        this.pendingWsFrames.push(data);
+        return;
       }
+      await this.processWsFrame(data);
     };
   }
 
+  private dispatchCoreFrame(data: Uint8Array) {
+    if (data.length < 5) return;
+    const msgType = data[0];
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const clientId = view.getUint32(1, false);
+    const payload = data.subarray(5);
+
+    if (msgType === 1) {
+      this.handleClientConnect(clientId);
+    } else if (msgType === 2) {
+      this.handleClientData(clientId, payload);
+    } else if (msgType === 3) {
+      this.handleClientDisconnect(clientId);
+    }
+  }
+
+  private async processWsFrame(data: Uint8Array) {
+    const msgType = data[0];
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+
+    if (msgType === 1 || msgType === 2 || msgType === 3) {
+      this.walSeq += 1n;
+      this.dispatchCoreFrame(data);
+      this.scheduleAck();
+      if (this.walSeq - this.lastCheckpointedWalSeq >= 200n && Date.now() - this._lastCheckpointAt >= 2000) {
+        this.sendCheckpoint();
+      }
+      return;
+    }
+
+    if (msgType === 6 && data.length >= 17) {
+      // MsgRestore: [6][uint64 cpSeq][uint64 lastAckedWalSeq][checkpoint bytes]
+      const cpSeq = view.getBigUint64(1, false);
+      const ackSeq = view.getBigUint64(9, false);
+      const cpBytes = data.subarray(17);
+
+      this.isRestoring = true;
+      this.walSeq = cpSeq;
+      this.lastCheckpointedWalSeq = cpSeq;
+      this.lastAckedWalSeq = ackSeq;
+      this.restoreLastAckedWalSeq = ackSeq;
+
+      try {
+        await this.importSnapshotBytes(cpBytes);
+      } catch (err) {
+        this.addLog(`Checkpoint restore failed: ${err}`, 'error');
+      } finally {
+        this.isRestoring = false;
+      }
+
+      while (this.pendingWsFrames.length > 0 && !this.isRestoring) {
+        const next = this.pendingWsFrames.shift()!;
+        await this.processWsFrame(next);
+      }
+      return;
+    }
+
+    if (msgType === 7 && data.length >= 14) {
+      // MsgWalFrame: [7][uint64 walSeq][inner frame]
+      const seq = view.getBigUint64(1, false);
+      const inner = data.subarray(9);
+      this.walSeq = seq;
+      this.suppressOutbound = seq <= this.restoreLastAckedWalSeq;
+      this.dispatchCoreFrame(inner);
+      return;
+    }
+
+    if (msgType === 8 && data.length >= 9) {
+      // MsgRestoreDone: [8][uint64 currentWalSeq]
+      const curSeq = view.getBigUint64(1, false);
+      this.suppressOutbound = false;
+      this.walSeq = curSeq;
+      this.windows = new Map(this.windows);
+      this.notifyGeomChange();
+      this.sendWalAck();
+      this.exposeAllMappedWindows();
+      this.addLog(
+        `Session restored (walSeq=${curSeq}, clients=${this.clients.size}, windows=${this.windows.size})`,
+        'info'
+      );
+    }
+  }
+
+  private exposeAllMappedWindows() {
+    for (const win of this.windows.values()) {
+      if (!win.mapped || win.clientId === 0 || win.windowClass !== 1) continue;
+      this.sendEventToMask(win, EVENT_MASKS.Exposure, (seq) =>
+        serializeExpose(seq, win.id, 0, 0, win.width, win.height)
+      );
+    }
+  }
+
+  private scheduleAck() {
+    if (this._ackTimer) return;
+    this._ackTimer = setTimeout(() => {
+      this._ackTimer = null;
+      this.sendWalAck();
+    }, 16);
+  }
+
+  private sendWalAck() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.isRestoring) return;
+    if (this.walSeq <= this.lastAckedWalSeq) return;
+    const pkt = new Uint8Array(9);
+    pkt[0] = 4; // MsgAck
+    new DataView(pkt.buffer).setBigUint64(1, this.walSeq, false);
+    this.ws.send(pkt);
+    this.lastAckedWalSeq = this.walSeq;
+  }
+
+  public flushSession() {
+    this.sendWalAck();
+    this.sendCheckpoint(true);
+  }
+
+  public sendCheckpoint(force = false) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.isRestoring) return;
+    if (this.walSeq === 0n) return;
+    if (!force && !this.stateDirty && this.walSeq <= this.lastCheckpointedWalSeq) return;
+
+    try {
+      const snap = this.exportSnapshotBytes();
+      const pkt = new Uint8Array(9 + snap.length);
+      pkt[0] = 5; // MsgCheckpoint
+      new DataView(pkt.buffer).setBigUint64(1, this.walSeq, false);
+      pkt.set(snap, 9);
+      this.ws.send(pkt);
+      this.lastCheckpointedWalSeq = this.walSeq;
+      this._lastCheckpointAt = Date.now();
+      this.stateDirty = false;
+      if (this.walSeq > this.lastAckedWalSeq) {
+        this.lastAckedWalSeq = this.walSeq;
+      }
+    } catch (err) {
+      this.addLog(`Checkpoint export failed: ${err}`, 'warn');
+    }
+  }
+
+  private bytesToBase64(bytes: Uint8Array): string {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 8192) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    }
+    return btoa(bin);
+  }
+
+  private base64ToBytes(b64: string): Uint8Array {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  public exportSnapshotBytes(): Uint8Array {
+    const clients = Array.from(this.clients.values()).map((c) => ({
+      id: c.id,
+      resourceIdBase: c.resourceIdBase,
+      resourceIdMask: c.resourceIdMask,
+      sequenceNumber: c.sequenceNumber,
+      lastSeq: c.lastSeq,
+      handshakeDone: c.handshakeDone,
+      byteOrder: c.byteOrder,
+      isLE: c.isLE,
+      bufferB64: c.buffer.length > 0 ? this.bytesToBase64(c.buffer) : '',
+    }));
+
+    const windows = Array.from(this.windows.values()).map((w) => ({
+      id: w.id,
+      clientId: w.clientId,
+      parentId: w.parentId,
+      children: [...w.children],
+      x: w.x,
+      y: w.y,
+      width: w.width,
+      height: w.height,
+      depth: w.depth,
+      borderWidth: w.borderWidth,
+      windowClass: w.windowClass,
+      backgroundPixel: w.backgroundPixel,
+      mapped: w.mapped,
+      eventMask: w.eventMask,
+      allEventMasks: w.allEventMasks,
+      clientEventMasks: Array.from(w.clientEventMasks.entries()),
+      properties: Array.from(w.properties.entries()).map(([atom, prop]) => [
+        atom,
+        {
+          type: prop.type,
+          format: prop.format,
+          dataB64: prop.data.length > 0 ? this.bytesToBase64(prop.data) : '',
+        },
+      ]),
+      title: w.title,
+      isTopLevel: w.isTopLevel,
+      overrideRedirect: w.overrideRedirect,
+      shaped: w.shaped,
+      shapeMask: w.shapeMask,
+      shapeMaskUrl:
+        w.shapeMaskCanvas && typeof w.shapeMaskCanvas.toDataURL === 'function'
+          ? w.shapeMaskCanvas.toDataURL('image/png')
+          : undefined,
+      minimized: w.minimized,
+      maximized: w.maximized,
+      prevBounds: w.prevBounds,
+      supportsWmDelete: w.supportsWmDelete,
+      supportsWmTakeFocus: w.supportsWmTakeFocus,
+      zIndex: w.zIndex,
+      canvasUrl:
+        w.isTopLevel && w.width > 1 && w.height > 1 && w.canvas && typeof w.canvas.toDataURL === 'function'
+          ? w.canvas.toDataURL('image/png')
+          : undefined,
+    }));
+
+    const pixmaps = Array.from(this.pixmaps.values()).map((p) => ({
+      id: p.id,
+      width: p.width,
+      height: p.height,
+      depth: p.depth,
+      dataUrl: p.canvas && typeof p.canvas.toDataURL === 'function' ? p.canvas.toDataURL('image/png') : undefined,
+    }));
+
+    const colormaps = Array.from(this.colormaps.values()).map((cm) => ({
+      id: cm.id,
+      entries: Array.from(cm.entries.entries()),
+    }));
+
+    const snapshot = {
+      v: 1,
+      atoms: this.atoms.exportState(),
+      render: exportRenderState(this),
+      clients,
+      windows,
+      pixmaps,
+      graphicsContexts: Array.from(this.graphicsContexts.entries()),
+      colormaps,
+      fonts: Array.from(this.fonts.entries()),
+      selections: Array.from(this.selections.entries()),
+      randrEventMasks: Array.from(this.randrEventMasks.entries()),
+      xiRawMotionClients: Array.from(this.xiRawMotionClients.values()),
+      activeWindowId: this.activeWindowId,
+      inputFocusWindowId: this.inputFocusWindowId,
+      nextZIndex: this.nextZIndex,
+      clipboardText: this.clipboardText,
+      hostClipboardText: this.hostClipboardText,
+    };
+
+    return new TextEncoder().encode(JSON.stringify(snapshot));
+  }
+
+  private drawDataUrlToCanvas(ctx: CanvasRenderingContext2D, dataUrl: string): Promise<void> {
+    return new Promise((resolve) => {
+      if (typeof Image === 'undefined') {
+        resolve();
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+        ctx.drawImage(img, 0, 0);
+        resolve();
+      };
+      img.onerror = () => resolve();
+      img.src = dataUrl;
+    });
+  }
+
+  public async importSnapshotBytes(bytes: Uint8Array): Promise<void> {
+    this.pointerGrab = null;
+    this.keyboardGrab = null;
+    this.lastHoverWindowId = null;
+
+    if (bytes.length === 0) {
+      this.windows.clear();
+      this.pixmaps.clear();
+      this.graphicsContexts.clear();
+      this.colormaps.clear();
+      this.fonts.clear();
+      this.clients.clear();
+      this.selections.clear();
+      this.randrEventMasks.clear();
+      this.xiRawMotionClients.clear();
+      importRenderState(this, null);
+      this.initRootWindow();
+      this.initDefaultColormap();
+      return;
+    }
+
+    const snap = JSON.parse(new TextDecoder().decode(bytes)) as {
+      v: number;
+      atoms?: { nextId: number; custom: Array<[string, number]> };
+      render?: SerializedRenderState;
+      clients?: Array<any>;
+      windows?: Array<any>;
+      pixmaps?: Array<any>;
+      graphicsContexts?: Array<[number, X11GC]>;
+      colormaps?: Array<{ id: number; entries: Array<[number, { red: number; green: number; blue: number }]> }>;
+      fonts?: Array<[number, X11Font]>;
+      selections?: Array<[number, { owner: number; time: number }]>;
+      randrEventMasks?: Array<[number, number]>;
+      xiRawMotionClients?: number[];
+      activeWindowId?: XID | null;
+      inputFocusWindowId?: XID | null;
+      nextZIndex?: number;
+      clipboardText?: string;
+      hostClipboardText?: string;
+    };
+
+    if (snap.atoms) {
+      this.atoms.importState(snap.atoms);
+    }
+    importRenderState(this, snap.render || null);
+
+    this.clients.clear();
+    for (const c of snap.clients || []) {
+      this.clients.set(c.id, {
+        id: c.id,
+        resourceIdBase: c.resourceIdBase,
+        resourceIdMask: c.resourceIdMask,
+        sequenceNumber: c.sequenceNumber,
+        lastSeq: c.lastSeq,
+        handshakeDone: c.handshakeDone,
+        byteOrder: c.byteOrder,
+        isLE: c.isLE,
+        buffer: c.bufferB64 ? this.base64ToBytes(c.bufferB64) : new Uint8Array(0),
+      });
+    }
+
+    this.graphicsContexts.clear();
+    for (const [id, gc] of snap.graphicsContexts || []) {
+      this.graphicsContexts.set(id, gc);
+    }
+
+    this.colormaps.clear();
+    for (const cm of snap.colormaps || []) {
+      this.colormaps.set(cm.id, { id: cm.id, entries: new Map(cm.entries) });
+    }
+    if (!this.colormaps.has(this.defaultColormapId)) {
+      this.initDefaultColormap();
+    }
+
+    this.fonts.clear();
+    for (const [id, font] of snap.fonts || []) {
+      this.fonts.set(id, font);
+    }
+
+    this.selections.clear();
+    for (const [atom, sel] of snap.selections || []) {
+      this.selections.set(atom, sel);
+    }
+
+    this.randrEventMasks.clear();
+    for (const [cid, mask] of snap.randrEventMasks || []) {
+      this.randrEventMasks.set(cid, mask);
+    }
+
+    this.xiRawMotionClients.clear();
+    for (const cid of snap.xiRawMotionClients || []) {
+      this.xiRawMotionClients.add(cid);
+    }
+
+    const imageLoads: Promise<void>[] = [];
+
+    this.pixmaps.clear();
+    for (const p of snap.pixmaps || []) {
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, p.width);
+      canvas.height = Math.max(1, p.height);
+      const ctx = canvas.getContext('2d')!;
+      if (p.depth === 1) (ctx as any).__x11Depth = 1;
+      this.pixmaps.set(p.id, { id: p.id, width: p.width, height: p.height, depth: p.depth, canvas, ctx });
+      if (p.dataUrl) {
+        imageLoads.push(this.drawDataUrlToCanvas(ctx, p.dataUrl));
+      }
+    }
+
+    const restoredWindows = new Map<XID, X11Window>();
+    for (const w of snap.windows || []) {
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, w.width);
+      canvas.height = Math.max(1, w.height);
+      const ctx = canvas.getContext('2d')!;
+      let shapeMaskCanvas: HTMLCanvasElement | undefined;
+      if (w.shapeMaskUrl) {
+        shapeMaskCanvas = document.createElement('canvas');
+        shapeMaskCanvas.width = Math.max(1, w.width);
+        shapeMaskCanvas.height = Math.max(1, w.height);
+        imageLoads.push(this.drawDataUrlToCanvas(shapeMaskCanvas.getContext('2d')!, w.shapeMaskUrl));
+      }
+      const props = new Map<number, X11Property>();
+      for (const [atom, prop] of w.properties || []) {
+        props.set(atom, {
+          type: prop.type,
+          format: prop.format,
+          data: prop.dataB64 ? this.base64ToBytes(prop.dataB64) : new Uint8Array(0),
+        });
+      }
+      restoredWindows.set(w.id, {
+        id: w.id,
+        clientId: w.clientId,
+        parentId: w.parentId,
+        children: w.children || [],
+        x: w.x,
+        y: w.y,
+        width: w.width,
+        height: w.height,
+        depth: w.depth,
+        borderWidth: w.borderWidth,
+        windowClass: w.windowClass,
+        backgroundPixel: w.backgroundPixel,
+        mapped: w.mapped,
+        eventMask: w.eventMask,
+        allEventMasks: w.allEventMasks,
+        clientEventMasks: new Map(w.clientEventMasks || []),
+        properties: props,
+        title: w.title,
+        canvas,
+        ctx,
+        isTopLevel: w.isTopLevel,
+        overrideRedirect: w.overrideRedirect,
+        shaped: w.shaped,
+        shapeMask: w.shapeMask,
+        shapeMaskCanvas,
+        minimized: w.minimized,
+        maximized: w.maximized,
+        prevBounds: w.prevBounds,
+        supportsWmDelete: w.supportsWmDelete,
+        supportsWmTakeFocus: w.supportsWmTakeFocus,
+        zIndex: w.zIndex,
+      });
+      if (w.canvasUrl) {
+        imageLoads.push(this.drawDataUrlToCanvas(ctx, w.canvasUrl));
+      }
+    }
+
+    this.windows = restoredWindows;
+    if (!this.windows.has(this.rootWindowId)) {
+      this.initRootWindow();
+    }
+
+    this.activeWindowId = snap.activeWindowId ?? null;
+    this.inputFocusWindowId = snap.inputFocusWindowId ?? null;
+    this.nextZIndex = snap.nextZIndex ?? 10;
+    this.clipboardText = snap.clipboardText ?? '';
+    this.hostClipboardText = snap.hostClipboardText ?? '';
+
+    if (imageLoads.length > 0) {
+      await Promise.all(imageLoads);
+    }
+  }
+
   public sendToClient(clientId: number, data: Uint8Array) {
+    if (this.suppressOutbound) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const packet = new Uint8Array(5 + data.length);
     packet[0] = 2; // MSG_DATA
@@ -645,6 +1175,7 @@ export class X11Server implements IX11ServerContext {
       this.lastHoverWindowId = null;
     }
     this.clients.delete(clientId);
+    this.xiRawMotionClients.delete(clientId);
     // Trigger reactivity
     this.windows = new Map(this.windows);
   }
@@ -1493,7 +2024,6 @@ export class X11Server implements IX11ServerContext {
         win.ctx.fillRect(0, 0, win.width, win.height);
       }
     }
-    win.svgNodes = [];
 
     // If top-level window has a single child window that fills the entire window (Athena/Xt shells e.g. xclock, xeyes),
     // resize the filling child window to match the parent geometry
@@ -1566,12 +2096,25 @@ export class X11Server implements IX11ServerContext {
     if (typeof text !== 'string') return;
     this.hostClipboardText = text;
     this.clipboardText = text;
+    if (text === '') {
+      this.clipboardImageBytes = null;
+      this.clipboardImageUrl = null;
+    }
     const clipAtom = this.atoms.getId('CLIPBOARD') || this.atoms.intern('CLIPBOARD', false);
     const primaryAtom = 1; // XA_PRIMARY
     const now = Date.now();
     this.selections.set(clipAtom, { owner: this.clipboardWindowId, time: now });
     this.selections.set(primaryAtom, { owner: this.clipboardWindowId, time: now });
     this.addLog(`Clipboard synced from host (${text.length} chars)`, 'info');
+  }
+
+  public setHostClipboardImage(pngBytes: Uint8Array) {
+    if (!pngBytes || pngBytes.length === 0) return;
+    this.clipboardImageBytes = pngBytes;
+    this.clipboardImageUrl = `data:image/png;base64,${this.bytesToBase64(pngBytes)}`;
+    const clipAtom = this.atoms.getId('CLIPBOARD') || this.atoms.intern('CLIPBOARD', false);
+    this.selections.set(clipAtom, { owner: this.clipboardWindowId, time: Date.now() });
+    this.addLog(`Clipboard PNG synced from host (${pngBytes.length} bytes)`, 'info');
   }
 
   public onAppCopiedText(text: string) {
@@ -1583,6 +2126,76 @@ export class X11Server implements IX11ServerContext {
       navigator.clipboard.writeText(text).catch(() => {
         // Can fail if browser tab does not have document focus
       });
+    }
+  }
+
+  public onAppCopiedImage(pngBytes: Uint8Array) {
+    if (!pngBytes || pngBytes.length === 0) return;
+    this.clipboardImageBytes = pngBytes;
+    this.clipboardImageUrl = `data:image/png;base64,${this.bytesToBase64(pngBytes)}`;
+    this.addLog(`Clipboard PNG copied from app (${pngBytes.length} bytes)`, 'info');
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+      const copy = new Uint8Array(pngBytes.length);
+      copy.set(pngBytes);
+      const blob = new Blob([copy.buffer], { type: 'image/png' });
+      navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]).catch(() => {});
+    }
+  }
+
+  public handleClipboardPropertyChange(clientId: number, propertyAtom: number, typeAtom: number, data: Uint8Array) {
+    const typeName = this.atoms.getName(typeAtom);
+    const clipWin = this.windows.get(this.clipboardWindowId);
+    const sender = this.clients.get(clientId);
+
+    const deleteAndNotify = () => {
+      if (clipWin) clipWin.properties.delete(propertyAtom);
+      if (sender) {
+        this.sendToClient(
+          sender.id,
+          serializePropertyNotify(sender.sequenceNumber, this.clipboardWindowId, propertyAtom, Date.now() & 0xffffffff, 1)
+        );
+      }
+    };
+
+    if (typeName === 'INCR') {
+      this.clipboardIncr.set(propertyAtom, { chunks: [], typeAtom: 0, totalBytes: 0 });
+      deleteAndNotify();
+      return;
+    }
+
+    const activeIncr = this.clipboardIncr.get(propertyAtom);
+    if (activeIncr) {
+      const MAX_INCR_BYTES = 16 * 1024 * 1024;
+      if (data.length > 0) {
+        if (activeIncr.totalBytes + data.length <= MAX_INCR_BYTES) {
+          activeIncr.chunks.push(new Uint8Array(data));
+          activeIncr.totalBytes += data.length;
+          if (!activeIncr.typeAtom) activeIncr.typeAtom = typeAtom;
+        }
+        deleteAndNotify();
+        return;
+      }
+      // 0-length chunk signals completion of INCR transfer
+      this.clipboardIncr.delete(propertyAtom);
+      const merged = new Uint8Array(activeIncr.totalBytes);
+      let off = 0;
+      for (const c of activeIncr.chunks) {
+        merged.set(c, off);
+        off += c.length;
+      }
+      const finalTypeName = this.atoms.getName(activeIncr.typeAtom);
+      if (finalTypeName === 'image/png') {
+        this.onAppCopiedImage(merged);
+      } else {
+        this.onAppCopiedText(new TextDecoder('utf-8').decode(merged));
+      }
+      return;
+    }
+
+    if (typeName === 'image/png') {
+      this.onAppCopiedImage(data);
+    } else {
+      this.onAppCopiedText(new TextDecoder('utf-8').decode(data));
     }
   }
 
@@ -1600,6 +2213,7 @@ export class X11Server implements IX11ServerContext {
     const utf8Atom = this.atoms.getId('UTF8_STRING') || this.atoms.intern('UTF8_STRING', false);
     const stringAtom = 31; // XA_STRING
     const textAtom = this.atoms.getId('TEXT') || this.atoms.intern('TEXT', false);
+    const imagePngAtom = this.atoms.getId('image/png') || this.atoms.intern('image/png', false);
     const atomType = 4; // XA_ATOM
 
     const reqWin = this.windows.get(requestor);
@@ -1610,6 +2224,7 @@ export class X11Server implements IX11ServerContext {
 
     if (target === targetsAtom) {
       const supported = [targetsAtom, utf8Atom, stringAtom, textAtom];
+      if (this.clipboardImageBytes) supported.push(imagePngAtom);
       const buf = new Uint8Array(supported.length * 4);
       const dv = new DataView(buf.buffer);
       for (let i = 0; i < supported.length; i++) {
@@ -1620,6 +2235,14 @@ export class X11Server implements IX11ServerContext {
           type: atomType,
           format: 32,
           data: buf,
+        });
+      }
+    } else if (target === imagePngAtom && this.clipboardImageBytes) {
+      if (reqWin) {
+        reqWin.properties.set(targetProperty, {
+          type: imagePngAtom,
+          format: 8,
+          data: this.clipboardImageBytes,
         });
       }
     } else if (target === utf8Atom || target === stringAtom || target === textAtom) {

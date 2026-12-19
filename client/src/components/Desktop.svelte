@@ -17,6 +17,116 @@
   let showClipboard = $state(false);
   let clipboardToast = $state<string | null>(null);
 
+  interface SharedFileEntry {
+    name: string;
+    path: string;
+    size: number;
+    is_dir: boolean;
+    mod_time: number;
+  }
+
+  let showFiles = $state(false);
+  let filesPath = $state('');
+  let fileEntries = $state<SharedFileEntry[]>([]);
+  let filesLoading = $state(false);
+  let uploadingFiles = $state(false);
+  let isDragOverFiles = $state(false);
+  let fileInputEl = $state<HTMLInputElement | null>(null);
+
+  async function loadFiles(subPath = filesPath) {
+    filesLoading = true;
+    try {
+      const q = subPath ? `?path=${encodeURIComponent(subPath)}` : '';
+      const res = await fetch(`/api/files${q}`, { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      filesPath = data.path || '';
+      fileEntries = data.entries || [];
+    } catch (err) {
+      showToast(`Could not load files: ${err}`);
+    } finally {
+      filesLoading = false;
+    }
+  }
+
+  async function uploadFileList(list: FileList | File[]) {
+    const items = Array.from(list);
+    if (items.length === 0) return;
+    uploadingFiles = true;
+    try {
+      const fd = new FormData();
+      for (const f of items) fd.append('files', f, f.name);
+      const q = filesPath ? `?path=${encodeURIComponent(filesPath)}` : '';
+      const res = await fetch(`/api/files/upload${q}`, {
+        method: 'POST',
+        body: fd,
+        credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(await res.text());
+      const data = await res.json();
+      const names: string[] = data.uploaded || [];
+      const targetLabel = filesPath ? `~/files/${filesPath}` : '~/files';
+      showToast(
+        names.length === 1
+          ? `Uploaded ${names[0]} to ${targetLabel}`
+          : `Uploaded ${names.length} files to ${targetLabel}`
+      );
+      if (showFiles) await loadFiles(filesPath);
+    } catch (err) {
+      showToast(`Upload failed: ${err}`);
+    } finally {
+      uploadingFiles = false;
+    }
+  }
+
+  function downloadFile(entry: SharedFileEntry) {
+    const a = document.createElement('a');
+    a.href = `/api/files/download?path=${encodeURIComponent(entry.path)}`;
+    a.download = entry.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  async function deleteFile(entry: SharedFileEntry) {
+    try {
+      const res = await fetch(`/api/files?path=${encodeURIComponent(entry.path)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+      });
+      if (!res.ok) throw new Error(await res.text());
+      showToast(`Deleted ${entry.name}`);
+      await loadFiles(filesPath);
+    } catch (err) {
+      showToast(`Delete failed: ${err}`);
+    }
+  }
+
+  function goUpDirectory() {
+    const parts = filesPath.split('/').filter(Boolean);
+    parts.pop();
+    loadFiles(parts.join('/'));
+  }
+
+  function handleWorkspaceDragOver(e: DragEvent) {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    isDragOverFiles = true;
+  }
+
+  function handleWorkspaceDragLeave(e: DragEvent) {
+    if (e.currentTarget === e.target) {
+      isDragOverFiles = false;
+    }
+  }
+
+  async function handleWorkspaceDrop(e: DragEvent) {
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    isDragOverFiles = false;
+    await uploadFileList(e.dataTransfer.files);
+  }
+
   function formatBytes(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
     const units = ['KB', 'MB', 'GB'];
@@ -30,6 +140,27 @@
 
   async function pasteFromHost() {
     try {
+      if (navigator.clipboard?.read) {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          if (item.types.includes('image/png')) {
+            const blob = await item.getType('image/png');
+            const buf = new Uint8Array(await blob.arrayBuffer());
+            serverState.setHostClipboardImage(buf);
+            showToast(`Synced PNG image (${formatBytes(buf.length)}) from host`);
+            return;
+          }
+          if (item.types.includes('text/plain')) {
+            const blob = await item.getType('text/plain');
+            const text = await blob.text();
+            if (text) {
+              serverState.setHostClipboardText(text);
+              showToast(`Synced ${text.length} characters from host`);
+              return;
+            }
+          }
+        }
+      }
       if (navigator.clipboard?.readText) {
         const text = await navigator.clipboard.readText();
         if (text) {
@@ -147,12 +278,33 @@
     if (typeof window !== 'undefined') {
       serverState.updateScreenDimensions(window.innerWidth, window.innerHeight);
     }
-    serverState.connect();
+    (async () => {
+      try {
+        await fetch('/api/session', { credentials: 'same-origin' });
+      } catch {}
+      serverState.connect();
+    })();
 
     const handleGlobalPaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') && !target.classList.contains('x11-dummy-input')) {
         return;
+      }
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (const item of items) {
+          if (item.type === 'image/png') {
+            const blob = item.getAsFile();
+            if (blob) {
+              blob.arrayBuffer().then((ab) => {
+                const bytes = new Uint8Array(ab);
+                serverState.setHostClipboardImage(bytes);
+                showToast(`Host PNG ready (${formatBytes(bytes.length)})`);
+              });
+              return;
+            }
+          }
+        }
       }
       const text = e.clipboardData?.getData('text/plain');
       if (text) {
@@ -345,11 +497,34 @@
         <span class="wm-dock-label">Kill</span>
       </button>
 
+      <!-- File Transfer Manager Toggle -->
+      <button
+        class="wm-dock-tile"
+        class:active={showFiles}
+        onclick={() => {
+          showFiles = !showFiles;
+          if (showFiles) {
+            showClipboard = false;
+            loadFiles(filesPath);
+          }
+        }}
+        title="Upload & Download Files (~/files)"
+      >
+        <span class="wm-dock-icon">📁</span>
+        <span class="wm-dock-label">Files</span>
+        {#if fileEntries.length > 0}
+          <span class="wm-dock-badge">{Math.min(fileEntries.length, 99)}</span>
+        {/if}
+      </button>
+
       <!-- Clipboard Manager Toggle -->
       <button
         class="wm-dock-tile"
         class:active={showClipboard}
-        onclick={() => (showClipboard = !showClipboard)}
+        onclick={() => {
+          showClipboard = !showClipboard;
+          if (showClipboard) showFiles = false;
+        }}
         title="Clipboard Manager & Sync ({serverState.clipboardText ? serverState.clipboardText.length + ' chars' : 'Empty'})"
       >
         <span class="wm-dock-icon">📋</span>
@@ -409,7 +584,20 @@
     class="desktop-workspace"
     bind:this={workspaceEl}
     oncontextmenu={handleWorkspaceContextMenu}
+    ondragover={handleWorkspaceDragOver}
+    ondragleave={handleWorkspaceDragLeave}
+    ondrop={handleWorkspaceDrop}
   >
+    {#if isDragOverFiles}
+      <div class="drop-overlay">
+        <div class="drop-overlay-card">
+          <span class="drop-overlay-icon">📤</span>
+          <div class="drop-overlay-text">
+            Drop files to upload to <code>~/files{filesPath ? '/' + filesPath : ''}</code>
+          </div>
+        </div>
+      </div>
+    {/if}
     {#if (wmConfig.initialPopup?.enabled ?? true) && topLevelWindows.length === 0}
       <div class="empty-state">
         <div class="empty-card">
@@ -532,6 +720,79 @@
       </aside>
     {/if}
 
+    <!-- File Transfer Drawer -->
+    {#if showFiles}
+      <aside class="files-drawer">
+        <div class="clipboard-header">
+          <div class="clipboard-header-title">
+            <span>📁 Shared Files</span>
+            <span class="clipboard-len">~/files{filesPath ? '/' + filesPath : ''}</span>
+          </div>
+          <div class="files-header-actions">
+            {#if filesPath}
+              <button class="btn-icon-sm" onclick={goUpDirectory} title="Up one folder">↑</button>
+            {/if}
+            <button class="btn-icon-sm" onclick={() => loadFiles(filesPath)} title="Refresh">↻</button>
+            <button class="btn-close-clipboard" onclick={() => (showFiles = false)}>✕</button>
+          </div>
+        </div>
+        <div class="clipboard-body">
+          <p class="clipboard-hint">
+            Drop files anywhere on the desktop or upload below. Accessible to Linux apps at <code>~/files</code> and Wine apps in <code>My Documents</code>.
+          </p>
+          <input
+            type="file"
+            multiple
+            class="hidden-file-input"
+            bind:this={fileInputEl}
+            onchange={(e) => {
+              const input = e.currentTarget as HTMLInputElement;
+              if (input.files) uploadFileList(input.files);
+              input.value = '';
+            }}
+          />
+          <div class="clipboard-actions">
+            <button
+              class="clip-action-btn primary"
+              onclick={() => fileInputEl?.click()}
+              disabled={uploadingFiles}
+            >
+              {uploadingFiles ? '⏳ Uploading...' : '📤 Upload Files'}
+            </button>
+          </div>
+          <div class="files-list">
+            {#if filesLoading}
+              <div class="files-empty">Loading...</div>
+            {:else if fileEntries.length === 0}
+              <div class="files-empty">No files yet. Upload a file or save one from an app.</div>
+            {:else}
+              {#each fileEntries as entry (entry.path)}
+                <div class="file-row">
+                  {#if entry.is_dir}
+                    <button class="file-name-btn" onclick={() => loadFiles(entry.path)}>
+                      <span>📂</span>
+                      <span class="file-name">{entry.name}</span>
+                    </button>
+                    <span class="file-size">folder</span>
+                  {:else}
+                    <span class="file-label">
+                      <span>📄</span>
+                      <span class="file-name" title={entry.name}>{entry.name}</span>
+                    </span>
+                    <span class="file-size">{formatBytes(entry.size)}</span>
+                    <div class="file-row-actions">
+                      <button class="btn-icon-sm" onclick={() => downloadFile(entry)} title="Download">⬇</button>
+                      <button class="btn-icon-sm danger" onclick={() => deleteFile(entry)} title="Delete">🗑</button>
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            {/if}
+          </div>
+        </div>
+      </aside>
+    {/if}
+
     <!-- Clipboard Manager Drawer -->
     {#if showClipboard}
       <aside class="clipboard-drawer">
@@ -544,8 +805,11 @@
         </div>
         <div class="clipboard-body">
           <p class="clipboard-hint">
-            Bidirectional sync active. Text copied in X11/Wine apps syncs to host; host Ctrl+V or the button below pastes into apps.
+            Bidirectional text & PNG sync (supports large INCR payloads). Copy in X11/Wine apps or paste from host.
           </p>
+          {#if serverState.clipboardImageUrl}
+            <img src={serverState.clipboardImageUrl} alt="Clipboard PNG preview" class="clipboard-img-preview" />
+          {/if}
           <textarea
             class="clipboard-textarea"
             bind:value={serverState.clipboardText}
@@ -1591,6 +1855,15 @@
     line-height: 1.4;
   }
 
+  .clipboard-img-preview {
+    max-width: 100%;
+    max-height: 120px;
+    object-fit: contain;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(0, 0, 0, 0.35);
+  }
+
   .clipboard-textarea {
     width: 100%;
     box-sizing: border-box;
@@ -1636,6 +1909,155 @@
   .clip-action-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+  }
+
+  /* File Transfer Drawer & Drop Overlay */
+  .files-drawer {
+    position: fixed;
+    bottom: 26px;
+    left: var(--wm-dock-width, 58px);
+    width: 460px;
+    max-height: 440px;
+    background: rgba(17, 18, 22, 0.88);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    border-right: 1px solid rgba(255, 255, 255, 0.12);
+    border-top-right-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    z-index: 8700;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
+  }
+
+  .files-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .hidden-file-input {
+    display: none;
+  }
+
+  .files-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 260px;
+    overflow-y: auto;
+  }
+
+  .files-empty {
+    font-size: 11px;
+    color: #6c7086;
+    padding: 16px 8px;
+    text-align: center;
+  }
+
+  .file-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.04);
+    font-size: 12px;
+    color: #cdd6f4;
+  }
+
+  .file-row:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .file-name-btn,
+  .file-label {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    border: none;
+    color: inherit;
+    font: inherit;
+    padding: 0;
+    text-align: left;
+  }
+
+  .file-name-btn {
+    cursor: pointer;
+    color: #89b4fa;
+  }
+
+  .file-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .file-size {
+    font-size: 10px;
+    color: #a6adc8;
+    white-space: nowrap;
+  }
+
+  .file-row-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .btn-icon-sm {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #cdd6f4;
+    border-radius: 4px;
+    font-size: 11px;
+    padding: 2px 6px;
+    cursor: pointer;
+  }
+
+  .btn-icon-sm:hover {
+    background: rgba(255, 255, 255, 0.16);
+    color: #fff;
+  }
+
+  .btn-icon-sm.danger:hover {
+    background: rgba(243, 139, 168, 0.2);
+    color: #f38ba8;
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 9500;
+    background: rgba(17, 17, 27, 0.65);
+    backdrop-filter: blur(6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .drop-overlay-card {
+    padding: 24px 36px;
+    border-radius: 12px;
+    border: 2px dashed #89b4fa;
+    background: rgba(30, 30, 46, 0.9);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    color: #cdd6f4;
+  }
+
+  .drop-overlay-icon {
+    font-size: 32px;
+  }
+
+  .drop-overlay-text {
+    font-size: 13px;
   }
 
   .clip-action-btn.primary {

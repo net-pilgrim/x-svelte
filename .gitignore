@@ -1,6 +1,4 @@
 node_modules/
 dist/
-zig-out/
-.zig-cache/
 server/go/x11-bridge
 *.log

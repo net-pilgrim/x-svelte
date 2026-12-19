@@ -488,6 +488,8 @@ export const handleRender = createHandler(
           }
         }
         ctx.restore();
+        const dstWin = server.windows.get(dstPic.drawable);
+        if (dstWin) server.applyShapeMask(server.getTopLevelWindow(dstWin));
         return;
       }
 
@@ -779,6 +781,8 @@ export const handleRender = createHandler(
         }
         ctx.fill();
         ctx.restore();
+        const dstWin = server.windows.get(dstPic.drawable);
+        if (dstWin) server.applyShapeMask(server.getTopLevelWindow(dstWin));
         return;
       }
 
@@ -1034,3 +1038,80 @@ export const handleRender = createHandler(
 );
 
 export const renderHandlers = [handleRender];
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export interface SerializedRenderState {
+  pictures: RenderPicture[];
+  glyphSets: Array<{
+    id: number;
+    format: number;
+    glyphs: Array<[number, Omit<RenderGlyph, 'data'> & { dataB64: string }]>;
+  }>;
+}
+
+export function exportRenderState(server: object): SerializedRenderState {
+  const state = renderStates.get(server);
+  if (!state) return { pictures: [], glyphSets: [] };
+  const pictures = Array.from(state.pictures.values());
+  const glyphSets = Array.from(state.glyphSets.values()).map((gs) => ({
+    id: gs.id,
+    format: gs.format,
+    glyphs: Array.from(gs.glyphs.entries()).map(([gid, g]) => [
+      gid,
+      {
+        w: g.w,
+        h: g.h,
+        x: g.x,
+        y: g.y,
+        xOff: g.xOff,
+        yOff: g.yOff,
+        stride: g.stride,
+        dataB64: bytesToBase64(g.data),
+      },
+    ] as [number, Omit<RenderGlyph, 'data'> & { dataB64: string }]),
+  }));
+  return { pictures, glyphSets };
+}
+
+export function importRenderState(server: object, data?: SerializedRenderState | null) {
+  const state: RenderState = {
+    pictures: new Map(),
+    glyphSets: new Map(),
+  };
+  if (data) {
+    for (const pic of data.pictures || []) {
+      state.pictures.set(pic.id, pic);
+    }
+    for (const gs of data.glyphSets || []) {
+      const glyphs = new Map<number, RenderGlyph>();
+      for (const [gid, g] of gs.glyphs || []) {
+        glyphs.set(gid, {
+          w: g.w,
+          h: g.h,
+          x: g.x,
+          y: g.y,
+          xOff: g.xOff,
+          yOff: g.yOff,
+          stride: g.stride,
+          data: base64ToBytes(g.dataB64),
+        });
+      }
+      state.glyphSets.set(gs.id, { id: gs.id, format: gs.format, glyphs });
+    }
+  }
+  renderStates.set(server, state);
+}

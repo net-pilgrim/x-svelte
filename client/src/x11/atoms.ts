@@ -146,4 +146,26 @@ export class AtomTable {
   public getId(name: string): number | undefined {
     return this.atomsByName.get(name);
   }
+
+  public exportState(): { nextId: number; custom: Array<[string, number]> } {
+    const custom: Array<[string, number]> = [];
+    for (const [name, id] of this.atomsByName.entries()) {
+      if (id >= 100) custom.push([name, id]);
+    }
+    return { nextId: this.nextId, custom };
+  }
+
+  public importState(data: { nextId: number; custom: Array<[string, number]> }) {
+    this.atomsByName.clear();
+    this.atomsById.clear();
+    for (const [name, id] of Object.entries(PREDEFINED_ATOMS)) {
+      this.atomsByName.set(name, id);
+      this.atomsById.set(id, name);
+    }
+    for (const [name, id] of data.custom || []) {
+      this.atomsByName.set(name, id);
+      this.atomsById.set(id, name);
+    }
+    this.nextId = data.nextId || 100;
+  }
 }

@@ -13,15 +13,6 @@ import {
   renderPutImage,
   renderCopyPlane,
 } from '../render';
-import {
-  svgClearArea,
-  svgPolyLine,
-  svgPolySegment,
-  svgPolyRectangle,
-  svgPolyArc,
-  svgPolyFillRectangle,
-  svgPolyFillArc,
-} from '../svg';
 import type { X11GC, X11Pixmap } from '../types';
 import { createHandler } from './types';
 
@@ -39,6 +30,9 @@ export const handleCreatePixmap = createHandler(
         canvas.width = Math.max(width, 1);
         canvas.height = Math.max(height, 1);
         const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+        if (depth === 1) {
+          (ctx as any).__x11Depth = 1;
+        }
 
         const pixmap: X11Pixmap = {
           id: pid,
@@ -209,9 +203,7 @@ export const handleClearArea = createHandler(
           const h = height > 0 ? height : win.height - y;
           ctx.fillStyle = pixelToHex(win.backgroundPixel ?? 0xffffff);
           ctx.fillRect(offset.x + x, offset.y + y, w, h);
-
-          const topWin = server.getTopLevelWindow(win);
-          svgClearArea(topWin, offset.x + x, offset.y + y, w, h, win.backgroundPixel ?? 0xffffff);
+          server.applyShapeMask(server.getTopLevelWindow(win));
 
           if (exposures) {
             const client = server.clients.get(win.clientId);
@@ -352,12 +344,6 @@ export const handlePolyLine = createHandler(
             isFirst = false;
           }
           renderPolyLine(ctx, gc, points, coordMode);
-
-          const targetWin = server.windows.get(did);
-          const topWin = targetWin ? server.getTopLevelWindow(targetWin) : null;
-          if (topWin) {
-            svgPolyLine(topWin, gc, 0, 0, points, coordMode);
-          }
         }
   }
 );
@@ -383,12 +369,6 @@ export const handlePolySegment = createHandler(
             });
           }
           renderPolySegment(ctx, gc, segments);
-
-          const targetWin = server.windows.get(did);
-          const topWin = targetWin ? server.getTopLevelWindow(targetWin) : null;
-          if (topWin) {
-            svgPolySegment(topWin, gc, 0, 0, segments);
-          }
         }
   }
 );
@@ -414,12 +394,6 @@ export const handlePolyRectangle = createHandler(
             });
           }
           renderPolyRectangle(ctx, gc, rects);
-
-          const targetWin = server.windows.get(did);
-          const topWin = targetWin ? server.getTopLevelWindow(targetWin) : null;
-          if (topWin) {
-            svgPolyRectangle(topWin, gc, 0, 0, rects);
-          }
         }
   }
 );
@@ -447,12 +421,6 @@ export const handlePolyArc = createHandler(
             });
           }
           renderPolyArc(ctx, gc, arcs);
-
-          const targetWin = server.windows.get(did);
-          const topWin = targetWin ? server.getTopLevelWindow(targetWin) : null;
-          if (topWin) {
-            svgPolyArc(topWin, gc, 0, 0, arcs);
-          }
         }
   }
 );
@@ -513,19 +481,8 @@ export const handlePolyFillRectangle = createHandler(
           renderPolyFillRectangle(ctx, gc, rects, tilePix?.canvas);
 
           const targetWin = server.windows.get(did);
-          if (targetWin && targetWin.shaped && targetWin.shapeMask) {
-            const maskPix = server.pixmaps.get(targetWin.shapeMask);
-            if (maskPix && targetWin.ctx) {
-              targetWin.ctx.save();
-              targetWin.ctx.globalCompositeOperation = 'destination-in';
-              targetWin.ctx.drawImage(maskPix.canvas, 0, 0);
-              targetWin.ctx.restore();
-            }
-          }
-
-          const topWin = targetWin ? server.getTopLevelWindow(targetWin) : null;
-          if (topWin) {
-            svgPolyFillRectangle(topWin, gc, 0, 0, rects);
+          if (targetWin) {
+            server.applyShapeMask(server.getTopLevelWindow(targetWin));
           }
         }
   }
@@ -554,11 +511,9 @@ export const handlePolyFillArc = createHandler(
             });
           }
           renderPolyFillArc(ctx, gc, arcs);
-
           const targetWin = server.windows.get(did);
-          const topWin = targetWin ? server.getTopLevelWindow(targetWin) : null;
-          if (topWin) {
-            svgPolyFillArc(topWin, gc, 0, 0, arcs);
+          if (targetWin) {
+            server.applyShapeMask(server.getTopLevelWindow(targetWin));
           }
         }
   }

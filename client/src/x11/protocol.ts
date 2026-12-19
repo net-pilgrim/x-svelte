@@ -123,7 +123,10 @@ export const OPCODES = {
   NoOperation: 127,
   RandR: 140,
   XInput: 131,
+  BigRequests: 133,
+  Sync: 134,
   XKB: 137,
+  XFixes: 138,
   GLX: 143,
   Render: 139,
 };
@@ -310,7 +313,10 @@ export const OPCODE_CATEGORY_MAP: Record<number, OpcodeCategory> = {
   [OPCODES.NoOperation]: OpcodeCategory.System,
   [OPCODES.RandR]: OpcodeCategory.Extension,
   [OPCODES.XInput]: OpcodeCategory.Extension,
+  [OPCODES.BigRequests]: OpcodeCategory.Extension,
+  [OPCODES.Sync]: OpcodeCategory.Extension,
   [OPCODES.XKB]: OpcodeCategory.Extension,
+  [OPCODES.XFixes]: OpcodeCategory.Extension,
   [OPCODES.GLX]: OpcodeCategory.Extension,
   [OPCODES.Render]: OpcodeCategory.Extension,
 };

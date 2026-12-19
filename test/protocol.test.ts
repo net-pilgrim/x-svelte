@@ -22,11 +22,11 @@ import {
   GLX_OPCODES,
   RENDER_OPCODES,
 } from '../client/src/x11/protocol.ts';
-import { handleRender } from '../client/src/x11/handlers/render.ts';
+import { handleRender, exportRenderState, importRenderState } from '../client/src/x11/handlers/render.ts';
 import { AtomTable } from '../client/src/x11/atoms.ts';
 import { BinaryReader, BinaryWriter } from '../client/src/x11/buffer.ts';
 import { domEventToKeycode, KEYCODE_MAP, KEYSYMS } from '../client/src/x11/keysyms.ts';
-import { createDefaultOpcodeRegistry } from '../client/src/x11/handlers/index.ts';
+import { createDefaultOpcodeRegistry, parseX11FontSpec } from '../client/src/x11/handlers/index.ts';
 import { TITLEBAR_HEIGHT } from '../client/src/x11/constants.ts';
 
 console.log('--- Running Protocol & Engine Unit Tests ---');
@@ -463,7 +463,7 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
     const rep = sentPackets[0];
     assert.strictEqual(rep.length % 4, 0, 'ListExtensions reply must be 4-byte aligned');
     assert.strictEqual(rep[0], 1, 'Reply type must be 1');
-    assert.strictEqual(rep[1], 6, 'Must report 6 extensions (SHAPE, RANDR, XInputExtension, XKEYBOARD, GLX, RENDER)');
+    assert.strictEqual(rep[1], 9, 'Must report 9 extensions (SHAPE, RANDR, XInputExtension, XKEYBOARD, GLX, RENDER, BIG-REQUESTS, XFIXES, SYNC)');
     const r = new BinaryReader(rep, 32, true);
     const len1 = r.readCard8();
     const name1 = r.readString(len1);
@@ -1523,6 +1523,325 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
   }
 
   console.log('✔ RENDER Extension Protocol verified');
+}
+
+// Test AtomTable & RENDER State Checkpoint Serialization Round-Trip
+{
+  const atomsA = new AtomTable();
+  const customId = atomsA.intern('_X_SVELTE_CUSTOM_PROP', false);
+  const exportedAtoms = atomsA.exportState();
+
+  const atomsB = new AtomTable();
+  atomsB.importState(exportedAtoms);
+  assert.strictEqual(atomsB.getId('_X_SVELTE_CUSTOM_PROP'), customId, 'Restored AtomTable must preserve custom atom ID');
+  assert.strictEqual(atomsB.getName(customId), '_X_SVELTE_CUSTOM_PROP', 'Restored AtomTable must preserve custom atom name');
+  assert.ok(atomsB.intern('_X_SVELTE_NEXT_PROP', false) > customId, 'Restored AtomTable nextId must advance past custom atoms');
+
+  const srvA: any = { addLog: () => {}, sendToClient: () => {}, windows: new Map(), pixmaps: new Map() };
+  const client: any = { id: 1, sequenceNumber: 1, isLE: true };
+  const wCreate = new BinaryWriter(16, true);
+  wCreate.writeCard32(0x501);
+  wCreate.writeCard32(0x100);
+  wCreate.writeCard32(4);
+  wCreate.writeCard32(0);
+  handleRender.execute(srvA, {
+    client,
+    opcode: OPCODES.Render,
+    dataByte: RENDER_OPCODES.CreatePicture,
+    reader: new BinaryReader(wCreate.toUint8Array(), 0, true),
+    seq: 1,
+    payload: wCreate.toUint8Array(),
+    isLE: true,
+  });
+
+  const exportedRender = exportRenderState(srvA);
+  const srvB: any = {};
+  importRenderState(srvB, JSON.parse(JSON.stringify(exportedRender)));
+  const reExported = exportRenderState(srvB);
+  assert.strictEqual(reExported.pictures.length, 1, 'Restored RENDER state must keep picture');
+  assert.strictEqual(reExported.pictures[0].id, 0x501, 'Restored RENDER picture ID must match');
+
+  console.log('✔ Checkpoint serialization (AtomTable & RENDER state) verified');
+}
+
+// Test XISelectEvents (XI_RawMotion) & SHAPE ShapeMask (xeyes support)
+{
+  const registry = createDefaultOpcodeRegistry();
+  const xinputHandler = registry.get(OPCODES.XInput)!;
+  const shapeHandler = registry.get(129)!;
+
+  const xiRawMotionClients = new Set<number>();
+  let shapeApplied = false;
+  const mockCanvas = {
+    width: 150,
+    height: 100,
+    getContext: () => ({
+      save() {},
+      restore() {},
+      clearRect() {},
+      drawImage() {},
+      fillRect() {},
+      globalCompositeOperation: 'source-over',
+    }),
+  };
+  (globalThis as any).document = { createElement: () => ({ ...mockCanvas }) };
+  const mockWin: any = { id: 0x100, width: 150, height: 100, shaped: false, canvas: mockCanvas, ctx: mockCanvas.getContext() };
+  const mockServer: any = {
+    rootWindowId: 1,
+    xiRawMotionClients,
+    windows: new Map([[0x100, mockWin]]),
+    pixmaps: new Map([[0x200, { id: 0x200, width: 150, height: 100, depth: 1, canvas: mockCanvas }]]),
+    getTopLevelWindow: (w: any) => w,
+    getDrawableOffset: () => ({ x: 0, y: 0 }),
+    applyShapeMask: () => { shapeApplied = true; },
+    addLog: () => {},
+    sendToClient: () => {},
+  };
+
+  // XISelectEvents with XI_RawMotion (bit 17 -> byte 2 = 0x02)
+  const wXi = new BinaryWriter(16, true);
+  wXi.writeCard32(1); // root win
+  wXi.writeCard16(1); // num_masks
+  wXi.writeCard16(0); // pad
+  wXi.writeCard16(1); // XIAllMasterDevices
+  wXi.writeCard16(1); // mask_len = 1 word (4 bytes)
+  wXi.writeCard8(0);
+  wXi.writeCard8(0);
+  wXi.writeCard8(0x02); // bit 17 = XI_RawMotion
+  wXi.writeCard8(0);
+
+  xinputHandler.execute(mockServer, {
+    client: { id: 7, sequenceNumber: 1 } as any,
+    opcode: OPCODES.XInput,
+    dataByte: XINPUT_OPCODES.SelectEvents,
+    reader: new BinaryReader(wXi.toUint8Array(), 0, true),
+    seq: 1,
+    payload: wXi.toUint8Array(),
+    isLE: true,
+  });
+  assert.ok(xiRawMotionClients.has(7), 'XISelectEvents must register XI_RawMotion client');
+
+  // SHAPE ShapeMask (minor=2, op=ShapeSet=0, destKind=ShapeBounding=0)
+  const wShape = new BinaryWriter(16, true);
+  wShape.writeCard8(0); // ShapeSet
+  wShape.writeCard8(0); // ShapeBounding
+  wShape.writeCard16(0);
+  wShape.writeCard32(0x100); // destWin
+  wShape.writeInt16(0);
+  wShape.writeInt16(0);
+  wShape.writeCard32(0x200); // srcBitmap
+
+  shapeHandler.execute(mockServer, {
+    client: { id: 7, sequenceNumber: 2 } as any,
+    opcode: 129,
+    dataByte: 2,
+    reader: new BinaryReader(wShape.toUint8Array(), 0, true),
+    seq: 2,
+    payload: wShape.toUint8Array(),
+    isLE: true,
+  });
+  assert.strictEqual(mockWin.shaped, true, 'ShapeMask must mark window shaped');
+  assert.ok(mockWin.shapeMaskCanvas, 'ShapeMask must clone bitmap into shapeMaskCanvas');
+  assert.strictEqual(shapeApplied, true, 'ShapeMask must apply mask immediately');
+
+  console.log('✔ XInput2 XI_RawMotion & SHAPE ShapeMask verified');
+}
+
+// Test Font Metrics, GLX QueryExtension, BIG-REQUESTS, XFIXES, SYNC
+{
+  // 1. Font metrics parsing (not hardcoded 8x13)
+  const bigMono = parseX11FontSpec('12x24', 10);
+  assert.strictEqual(bigMono.charWidth, 12, '12x24 charWidth must be 12');
+  assert.strictEqual(bigMono.sizePx, 24, '12x24 sizePx must be 24');
+  assert.ok(bigMono.ascent > 14, `12x24 ascent must scale (>14), got ${bigMono.ascent}`);
+
+  const helvBold = parseX11FontSpec('-adobe-helvetica-bold-r-normal--18-180-75-75-p-98-iso8859-1', 11);
+  assert.strictEqual(helvBold.bold, true, 'XLFD bold must be parsed');
+  assert.strictEqual(helvBold.monospace, false, 'XLFD proportional spacing must be parsed');
+  assert.strictEqual(helvBold.sizePx, 18, 'XLFD pixel size must be 18');
+
+  const registry = createDefaultOpcodeRegistry();
+  const sent: Uint8Array[] = [];
+  const mockSrv: any = {
+    rootWindowId: 1,
+    rootPointerX: 10,
+    rootPointerY: 20,
+    windows: new Map(),
+    addLog: () => {},
+    sendToClient: (_id: number, data: Uint8Array) => sent.push(data),
+  };
+  const client: any = { id: 1, sequenceNumber: 1 };
+
+  // 2. QueryExtension for GLX, BIG-REQUESTS, XFIXES, SYNC
+  const qExt = registry.get(OPCODES.QueryExtension)!;
+  for (const [name, expectedMajor] of [
+    ['GLX', OPCODES.GLX],
+    ['BIG-REQUESTS', OPCODES.BigRequests],
+    ['XFIXES', OPCODES.XFixes],
+    ['SYNC', OPCODES.Sync],
+  ] as const) {
+    sent.length = 0;
+    const w = new BinaryWriter(4 + name.length, true);
+    w.writeCard16(name.length);
+    w.writeCard16(0);
+    w.writeString(name);
+    qExt.execute(mockSrv, {
+      client,
+      opcode: OPCODES.QueryExtension,
+      dataByte: 0,
+      reader: new BinaryReader(w.toUint8Array(), 0, true),
+      seq: 1,
+      payload: w.toUint8Array(),
+      isLE: true,
+    });
+    assert.strictEqual(sent.length, 1, `QueryExtension "${name}" must reply`);
+    assert.strictEqual(sent[0][8], 1, `"${name}" must be present`);
+    assert.strictEqual(sent[0][9], expectedMajor, `"${name}" major opcode must match`);
+  }
+
+  // 3. BIG-REQUESTS BigReqEnable
+  sent.length = 0;
+  registry.get(OPCODES.BigRequests)!.execute(mockSrv, {
+    client,
+    opcode: OPCODES.BigRequests,
+    dataByte: 0,
+    reader: new BinaryReader(new Uint8Array(0), 0, true),
+    seq: 2,
+    payload: new Uint8Array(4),
+    isLE: true,
+  });
+  assert.strictEqual(new DataView(sent[0].buffer).getUint32(8, true), 4194303);
+
+  // 4. XFIXES QueryVersion (5.0) + CreateRegion / FetchRegion
+  sent.length = 0;
+  const xfixes = registry.get(OPCODES.XFixes)!;
+  xfixes.execute(mockSrv, {
+    client,
+    opcode: OPCODES.XFixes,
+    dataByte: 0,
+    reader: new BinaryReader(new Uint8Array(8), 0, true),
+    seq: 3,
+    payload: new Uint8Array(12),
+    isLE: true,
+  });
+  assert.strictEqual(new DataView(sent[0].buffer).getUint32(8, true), 5, 'XFIXES major must be 5');
+
+  const wReg = new BinaryWriter(12, true);
+  wReg.writeCard32(0x700);
+  wReg.writeInt16(5); wReg.writeInt16(10); wReg.writeCard16(50); wReg.writeCard16(60);
+  xfixes.execute(mockSrv, {
+    client, opcode: OPCODES.XFixes, dataByte: 5,
+    reader: new BinaryReader(wReg.toUint8Array(), 0, true), seq: 4, payload: wReg.toUint8Array(), isLE: true,
+  });
+  sent.length = 0;
+  const wFetch = new BinaryWriter(4, true);
+  wFetch.writeCard32(0x700);
+  xfixes.execute(mockSrv, {
+    client, opcode: OPCODES.XFixes, dataByte: 19,
+    reader: new BinaryReader(wFetch.toUint8Array(), 0, true), seq: 5, payload: wFetch.toUint8Array(), isLE: true,
+  });
+  assert.strictEqual(sent[0].length, 40, 'FetchRegion must return 32-byte header + 8-byte rect');
+
+  // 5. SYNC CreateCounter + ChangeCounter + QueryCounter
+  const sync = registry.get(OPCODES.Sync)!;
+  const wCnt = new BinaryWriter(12, true);
+  wCnt.writeCard32(0x800); wCnt.writeInt32(0); wCnt.writeCard32(41);
+  sync.execute(mockSrv, {
+    client, opcode: OPCODES.Sync, dataByte: 2,
+    reader: new BinaryReader(wCnt.toUint8Array(), 0, true), seq: 6, payload: wCnt.toUint8Array(), isLE: true,
+  });
+  const wAdd = new BinaryWriter(12, true);
+  wAdd.writeCard32(0x800); wAdd.writeInt32(0); wAdd.writeCard32(1);
+  sync.execute(mockSrv, {
+    client, opcode: OPCODES.Sync, dataByte: 4,
+    reader: new BinaryReader(wAdd.toUint8Array(), 0, true), seq: 7, payload: wAdd.toUint8Array(), isLE: true,
+  });
+  sent.length = 0;
+  const wQry = new BinaryWriter(4, true);
+  wQry.writeCard32(0x800);
+  sync.execute(mockSrv, {
+    client, opcode: OPCODES.Sync, dataByte: 5,
+    reader: new BinaryReader(wQry.toUint8Array(), 0, true), seq: 8, payload: wQry.toUint8Array(), isLE: true,
+  });
+  assert.strictEqual(new DataView(sent[0].buffer).getUint32(12, true), 42, 'SYNC QueryCounter must return 42');
+
+  console.log('✔ Font metrics, GLX QueryExtension, BIG-REQUESTS, XFIXES, SYNC verified');
+}
+
+// Test Hybrid Indirect WebGL2 GLX vs Direct Fallback
+{
+  const registry = createDefaultOpcodeRegistry();
+  const glx = registry.get(OPCODES.GLX)!;
+  const sent: Uint8Array[] = [];
+  const mockSrv: any = {
+    windows: new Map(),
+    addLog: () => {},
+    sendToClient: (_id: number, data: Uint8Array) => sent.push(data),
+  };
+  const client: any = { id: 1, sequenceNumber: 1 };
+
+  // 1. Legacy CreateContext(isDirect=0) -> IsDirect must reply 0 (Indirect WebGL2 path)
+  const wCreate = new BinaryWriter(20, true);
+  wCreate.writeCard32(0x9001); // ctxId
+  wCreate.writeCard32(0x20);   // visual
+  wCreate.writeCard32(0);      // screen
+  wCreate.writeCard32(0);      // shareList
+  wCreate.writeCard8(0);       // isDirect = false
+  wCreate.writeCard8(0); wCreate.writeCard16(0);
+  glx.execute(mockSrv, {
+    client, opcode: OPCODES.GLX, dataByte: GLX_OPCODES.CreateContext,
+    reader: new BinaryReader(wCreate.toUint8Array(), 0, true), seq: 1, payload: wCreate.toUint8Array(), isLE: true,
+  });
+
+  sent.length = 0;
+  const wIsDir = new BinaryWriter(4, true);
+  wIsDir.writeCard32(0x9001);
+  glx.execute(mockSrv, {
+    client, opcode: OPCODES.GLX, dataByte: GLX_OPCODES.IsDirect,
+    reader: new BinaryReader(wIsDir.toUint8Array(), 0, true), seq: 2, payload: wIsDir.toUint8Array(), isLE: true,
+  });
+  assert.strictEqual(sent[0][8], 0, 'Indirect CreateContext must report IsDirect=0');
+
+  // 2. CreateContextAttribsARB (modern GL 3.0+) -> IsDirect must reply 1 (Mesa llvmpipe fallback)
+  const wArb = new BinaryWriter(4, true);
+  wArb.writeCard32(0x9002);
+  glx.execute(mockSrv, {
+    client, opcode: OPCODES.GLX, dataByte: GLX_OPCODES.CreateContextAttribsARB,
+    reader: new BinaryReader(wArb.toUint8Array(), 0, true), seq: 3, payload: wArb.toUint8Array(), isLE: true,
+  });
+
+  sent.length = 0;
+  const wIsDir2 = new BinaryWriter(4, true);
+  wIsDir2.writeCard32(0x9002);
+  glx.execute(mockSrv, {
+    client, opcode: OPCODES.GLX, dataByte: GLX_OPCODES.IsDirect,
+    reader: new BinaryReader(wIsDir2.toUint8Array(), 0, true), seq: 4, payload: wIsDir2.toUint8Array(), isLE: true,
+  });
+  assert.strictEqual(sent[0][8], 1, 'CreateContextAttribsARB must report IsDirect=1 (llvmpipe fallback)');
+
+  // 3. GenLists & GetString & GetIntegerv replies
+  sent.length = 0;
+  const wGen = new BinaryWriter(8, true);
+  wGen.writeCard32(1); // tag
+  wGen.writeInt32(3);  // range
+  glx.execute(mockSrv, {
+    client, opcode: OPCODES.GLX, dataByte: 104,
+    reader: new BinaryReader(wGen.toUint8Array(), 0, true), seq: 5, payload: wGen.toUint8Array(), isLE: true,
+  });
+  assert.strictEqual(new DataView(sent[0].buffer).getUint32(8, true), 1, 'GenLists must allocate base=1');
+
+  sent.length = 0;
+  const wStr = new BinaryWriter(8, true);
+  wStr.writeCard32(1);
+  wStr.writeCard32(0x1f01); // GL_RENDERER
+  glx.execute(mockSrv, {
+    client, opcode: OPCODES.GLX, dataByte: 129,
+    reader: new BinaryReader(wStr.toUint8Array(), 0, true), seq: 6, payload: wStr.toUint8Array(), isLE: true,
+  });
+  const rendererStr = new TextDecoder().decode(sent[0].subarray(32)).replace(/\0+$/, '');
+  assert.ok(rendererStr.includes('WebGL2'), `GL_RENDERER must report WebGL2, got "${rendererStr}"`);
+
+  console.log('✔ Hybrid Indirect WebGL2 GLX & Direct llvmpipe fallback verified');
 }
 
 console.log('ALL UNIT TESTS PASSED! 🚀');

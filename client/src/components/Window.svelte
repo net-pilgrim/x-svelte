@@ -48,7 +48,7 @@
       if (!canvasContainer.contains(win.canvas)) {
         canvasContainer.replaceChildren(win.canvas);
         win.canvas.style.display = 'block';
-        win.canvas.style.imageRendering = 'pixelated';
+        win.canvas.style.imageRendering = window.devicePixelRatio > 1 ? 'auto' : 'pixelated';
         win.canvas.tabIndex = 0;
         win.canvas.style.position = 'absolute';
         win.canvas.style.left = '0';
@@ -276,7 +276,7 @@
     </div>
   {/if}
 
-  <!-- Backing Viewport (Hardware-Accelerated SVG or Canvas) -->
+  <!-- Backing Viewport (Canvas 2D) -->
   <div
     class="x11-viewport"
     class:borderless={win.overrideRedirect}
@@ -290,85 +290,9 @@
     oncontextmenu={(e) => e.preventDefault()}
     role="presentation"
   >
-    {#if serverState.rendererMode === 'svg'}
-      <svg
-        class="x11-svg-viewport"
-        viewBox="0 0 {winWidth} {winHeight}"
-        width="{winWidth}"
-        height="{winHeight}"
-      >
-        {#each (win.svgNodes || []) as node (node.id)}
-          {#if node.type === 'rect'}
-            <rect
-              x={node.x}
-              y={node.y}
-              width={node.width}
-              height={node.height}
-              fill={node.fill || 'none'}
-              stroke={node.stroke || 'none'}
-              stroke-width={node.strokeWidth || 0}
-              rx={node.rx || 0}
-              ry={node.ry || 0}
-            />
-          {:else if node.type === 'ellipse'}
-            <ellipse
-              cx={node.cx}
-              cy={node.cy}
-              rx={node.rx}
-              ry={node.ry}
-              fill={node.fill || 'none'}
-              stroke={node.stroke || 'none'}
-              stroke-width={node.strokeWidth || 0}
-            />
-          {:else if node.type === 'path'}
-            <path
-              d={node.d}
-              fill={node.fill || 'none'}
-              stroke={node.stroke || 'none'}
-              stroke-width={node.strokeWidth || 0}
-            />
-          {:else if node.type === 'segment'}
-            <line
-              x1={node.x1}
-              y1={node.y1}
-              x2={node.x2}
-              y2={node.y2}
-              stroke={node.stroke}
-              stroke-width={node.strokeWidth}
-            />
-          {:else if node.type === 'polyline'}
-            <polyline
-              points={node.points}
-              fill={node.fill || 'none'}
-              stroke={node.stroke}
-              stroke-width={node.strokeWidth}
-            />
-          {:else if node.type === 'text'}
-            {#if node.bgBox}
-              <rect
-                x={node.bgBox.x}
-                y={node.bgBox.y}
-                width={node.bgBox.width}
-                height={node.bgBox.height}
-                fill={node.bgBox.fill}
-              />
-            {/if}
-            <text
-              x={node.x}
-              y={node.y}
-              fill={node.fill}
-              font-family={node.fontFamily}
-              font-size={node.fontSize}
-              dominant-baseline="alphabetic"
-            >{node.text}</text>
-          {/if}
-        {/each}
-      </svg>
-    {/if}
     <div
       class="canvas-container"
       bind:this={canvasContainer}
-      style:display={serverState.rendererMode === 'canvas' ? 'block' : 'none'}
     ></div>
   </div>
 
@@ -407,8 +331,12 @@
     border-radius: 0;
   }
 
-  .x11-window.shaped {
+  .x11-window.shaped,
+  .x11-window.shaped.active,
+  .x11-window.shaped.dragging {
     background: transparent !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
     box-shadow: none !important;
   }
 
@@ -514,22 +442,9 @@
     outline: none;
   }
 
-  .x11-svg-viewport {
-    display: block;
-    width: 100%;
-    height: 100%;
-    user-select: none;
-    shape-rendering: geometricPrecision;
-    text-rendering: geometricPrecision;
-  }
-
   .canvas-container {
     width: 100%;
     height: 100%;
-  }
-
-  :global(.x11-viewport canvas) {
-    image-rendering: pixelated;
   }
 
   /* Resizers */

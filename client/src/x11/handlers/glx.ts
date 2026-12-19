@@ -1,6 +1,37 @@
 import { OPCODES, GLX_OPCODES } from '../protocol';
 import { BinaryWriter } from '../buffer';
+import { GLXWebGLContext } from '../webgl_glx';
 import { createHandler } from './types';
+
+interface GLXContextRecord {
+  id: number;
+  isDirect: boolean;
+  drawable: number;
+  tag: number;
+  webgl: GLXWebGLContext | null;
+}
+
+interface GLXServerState {
+  contexts: Map<number, GLXContextRecord>;
+  tagToContext: Map<number, GLXContextRecord>;
+  nextTag: number;
+  nextDisplayList: number;
+}
+
+const glxStates = new WeakMap<object, GLXServerState>();
+function getGLXState(server: object): GLXServerState {
+  let s = glxStates.get(server);
+  if (!s) {
+    s = {
+      contexts: new Map(),
+      tagToContext: new Map(),
+      nextTag: 1,
+      nextDisplayList: 1,
+    };
+    glxStates.set(server, s);
+  }
+  return s;
+}
 
 // Standard GLX visual configs (numProps = 18)
 // 18 properties per visual:
@@ -77,8 +108,101 @@ export const handleGLX = createHandler(
   'GLX',
   (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
     const minorOpcode = dataByte;
+    const glxState = getGLXState(server);
 
     switch (minorOpcode) {
+      case GLX_OPCODES.Render: {
+        const contextTag = reader.readCard32();
+        const rec = glxState.tagToContext.get(contextTag);
+        if (rec?.webgl) {
+          rec.webgl.executeRenderStream(payload.subarray(8), isLE);
+        }
+        return;
+      }
+
+      case GLX_OPCODES.RenderLarge: {
+        const contextTag = reader.readCard32();
+        const reqNum = reader.readCard16();
+        const reqTotal = reader.readCard16();
+        const dataBytes = reader.readCard32();
+        const rec = glxState.tagToContext.get(contextTag);
+        if (rec?.webgl && dataBytes > 0) {
+          rec.webgl.executeRenderLarge(reqNum, reqTotal, payload.subarray(16, 16 + dataBytes), isLE);
+        }
+        return;
+      }
+
+      case GLX_OPCODES.CreateContext: {
+        const ctxId = reader.readCard32();
+        reader.skip(12); // visual, screen, shareList
+        const requestedDirect = reader.remaining() >= 1 ? reader.readCard8() !== 0 : false;
+        const webgl = requestedDirect ? null : new GLXWebGLContext();
+        glxState.contexts.set(ctxId, {
+          id: ctxId,
+          isDirect: requestedDirect,
+          drawable: 0,
+          tag: 0,
+          webgl,
+        });
+        server.addLog(`GLX: CreateContext ctx=0x${ctxId.toString(16)} direct=${requestedDirect}`, 'x11');
+        return;
+      }
+
+      case GLX_OPCODES.CreateNewContext: {
+        const ctxId = reader.readCard32();
+        reader.skip(16); // fbconfig, screen, renderType, shareList
+        const requestedDirect = reader.remaining() >= 1 ? reader.readCard8() !== 0 : false;
+        const webgl = requestedDirect ? null : new GLXWebGLContext();
+        glxState.contexts.set(ctxId, {
+          id: ctxId,
+          isDirect: requestedDirect,
+          drawable: 0,
+          tag: 0,
+          webgl,
+        });
+        server.addLog(`GLX: CreateNewContext ctx=0x${ctxId.toString(16)} direct=${requestedDirect}`, 'x11');
+        return;
+      }
+
+      case GLX_OPCODES.CreateContextAttribsARB: {
+        // Modern GL 3.0+ contexts fall back to Mesa llvmpipe direct rendering + PutImage
+        const ctxId = reader.readCard32();
+        glxState.contexts.set(ctxId, {
+          id: ctxId,
+          isDirect: true,
+          drawable: 0,
+          tag: 0,
+          webgl: null,
+        });
+        server.addLog(`GLX: CreateContextAttribsARB ctx=0x${ctxId.toString(16)} (direct fallback)`, 'x11');
+        return;
+      }
+
+      case GLX_OPCODES.DestroyContext: {
+        const ctxId = reader.readCard32();
+        const rec = glxState.contexts.get(ctxId);
+        if (rec) {
+          rec.webgl?.destroy();
+          if (rec.tag) glxState.tagToContext.delete(rec.tag);
+          glxState.contexts.delete(ctxId);
+        }
+        return;
+      }
+
+      case GLX_OPCODES.SwapBuffers: {
+        const contextTag = reader.readCard32();
+        const drawable = reader.readCard32();
+        const rec = glxState.tagToContext.get(contextTag);
+        if (rec?.webgl) {
+          const win = server.windows?.get(drawable || rec.drawable);
+          if (win) {
+            rec.webgl.ensureSize(win.width, win.height);
+            rec.webgl.swapTo(win);
+          }
+        }
+        return;
+      }
+
       case GLX_OPCODES.QueryVersion: {
         const major = reader.readCard32();
         const minor = reader.readCard32();
@@ -203,16 +327,18 @@ export const handleGLX = createHandler(
       }
 
       case GLX_OPCODES.IsDirect: {
-        const _ctx = reader.readCard32();
+        const ctxId = reader.readCard32();
+        const rec = glxState.contexts.get(ctxId);
+        const isDirect = rec ? rec.isDirect : true;
         const w = new BinaryWriter(32, isLE);
         w.writeCard8(1);
         w.writeCard8(0);
         w.writeCard16(seq);
         w.writeCard32(0);
-        w.writeCard8(1); // isDirect = true
+        w.writeCard8(isDirect ? 1 : 0);
         for (let i = 0; i < 23; i++) w.writeCard8(0);
         server.sendToClient(client.id, w.toUint8Array());
-        server.addLog(`GLX: IsDirect -> true`, 'x11');
+        server.addLog(`GLX: IsDirect ctx=0x${ctxId.toString(16)} -> ${isDirect}`, 'x11');
         return;
       }
 
@@ -221,15 +347,32 @@ export const handleGLX = createHandler(
         const context = reader.readCard32();
         const _oldContextTag = reader.readCard32();
 
+        let tag = 0;
+        if (context !== 0) {
+          let rec = glxState.contexts.get(context);
+          if (!rec) {
+            rec = { id: context, isDirect: false, drawable, tag: 0, webgl: new GLXWebGLContext() };
+            glxState.contexts.set(context, rec);
+          }
+          rec.drawable = drawable;
+          if (!rec.tag) {
+            rec.tag = glxState.nextTag++;
+          }
+          tag = rec.tag;
+          glxState.tagToContext.set(tag, rec);
+          const win = server.windows?.get(drawable);
+          if (win && rec.webgl) rec.webgl.ensureSize(win.width, win.height);
+        }
+
         const w = new BinaryWriter(32, isLE);
         w.writeCard8(1);
         w.writeCard8(0);
         w.writeCard16(seq);
         w.writeCard32(0);
-        w.writeCard32(1); // contextTag = 1
+        w.writeCard32(tag);
         for (let i = 0; i < 20; i++) w.writeCard8(0);
         server.sendToClient(client.id, w.toUint8Array());
-        server.addLog(`GLX: MakeCurrent (drawable=0x${drawable.toString(16)}, ctx=0x${context.toString(16)}) -> tag=1`, 'x11');
+        server.addLog(`GLX: MakeCurrent (drawable=0x${drawable.toString(16)}, ctx=0x${context.toString(16)}) -> tag=${tag}`, 'x11');
         return;
       }
 
@@ -239,15 +382,32 @@ export const handleGLX = createHandler(
         const _readDrawable = reader.readCard32();
         const context = reader.readCard32();
 
+        let tag = 0;
+        if (context !== 0) {
+          let rec = glxState.contexts.get(context);
+          if (!rec) {
+            rec = { id: context, isDirect: false, drawable, tag: 0, webgl: new GLXWebGLContext() };
+            glxState.contexts.set(context, rec);
+          }
+          rec.drawable = drawable;
+          if (!rec.tag) {
+            rec.tag = glxState.nextTag++;
+          }
+          tag = rec.tag;
+          glxState.tagToContext.set(tag, rec);
+          const win = server.windows?.get(drawable);
+          if (win && rec.webgl) rec.webgl.ensureSize(win.width, win.height);
+        }
+
         const w = new BinaryWriter(32, isLE);
         w.writeCard8(1);
         w.writeCard8(0);
         w.writeCard16(seq);
         w.writeCard32(0);
-        w.writeCard32(1); // contextTag = 1
+        w.writeCard32(tag);
         for (let i = 0; i < 20; i++) w.writeCard8(0);
         server.sendToClient(client.id, w.toUint8Array());
-        server.addLog(`GLX: MakeContextCurrent (draw=0x${drawable.toString(16)}, ctx=0x${context.toString(16)}) -> tag=1`, 'x11');
+        server.addLog(`GLX: MakeContextCurrent (draw=0x${drawable.toString(16)}, ctx=0x${context.toString(16)}) -> tag=${tag}`, 'x11');
         return;
       }
 
@@ -326,19 +486,143 @@ export const handleGLX = createHandler(
         return;
       }
 
+      // Indirect GLX Single Opcodes (X_GLsop_*)
+      case 101: {
+        // NewList: tag(4), list(4), mode(4)
+        const tag = reader.readCard32();
+        const listId = reader.readCard32();
+        const mode = reader.readCard32();
+        glxState.tagToContext.get(tag)?.webgl?.startList(listId, mode);
+        return;
+      }
+
+      case 102: {
+        // EndList: tag(4)
+        const tag = reader.readCard32();
+        glxState.tagToContext.get(tag)?.webgl?.endList();
+        return;
+      }
+
+      case 103: {
+        // DeleteLists: tag(4), list(4), range(4)
+        const tag = reader.readCard32();
+        const base = reader.readCard32();
+        const range = reader.readInt32();
+        glxState.tagToContext.get(tag)?.webgl?.deleteLists(base, range);
+        return;
+      }
+
+      case 104: {
+        // GenLists: tag(4), range(4) -> reply base(4)
+        reader.skip(4);
+        const range = reader.readInt32();
+        const base = range > 0 ? glxState.nextDisplayList : 0;
+        if (range > 0) glxState.nextDisplayList += range;
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard32(base);
+        for (let i = 0; i < 20; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case 108: // Finish
+      case 115: {
+        // GetError -> 0 (GL_NO_ERROR)
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        for (let i = 0; i < 24; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case 112: {
+        // GetBooleanv -> 1 byte = 0
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard32(0); // pad
+        w.writeCard32(1); // n = 1
+        for (let i = 0; i < 16; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case 116: {
+        // GetFloatv -> 1 float = 1.0
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard32(0);
+        w.writeCard32(1);
+        w.writeCard32(0x3f800000); // 1.0f
+        for (let i = 0; i < 12; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case 117: {
+        // GetIntegerv: tag(4), pname(4)
+        reader.skip(4);
+        const pname = reader.readCard32();
+        let val = 16;
+        if (pname === 0x0d33) val = 4096; // GL_MAX_TEXTURE_SIZE
+        else if (pname === 0x0d31) val = 8; // GL_MAX_LIGHTS
+        else if (pname === 0x0d36) val = 32; // GL_MAX_MODELVIEW_STACK_DEPTH
+        else if (pname === 0x0d38) val = 16; // GL_MAX_PROJECTION_STACK_DEPTH
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard32(0); // pad
+        w.writeCard32(1); // n = 1
+        w.writeInt32(val);
+        for (let i = 0; i < 12; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case 129: {
+        // GetString: tag(4), name(4)
+        reader.skip(4);
+        const name = reader.readCard32();
+        let str = '1.4 X-Svelte WebGL2';
+        if (name === 0x1f00) str = 'X-Svelte'; // GL_VENDOR
+        else if (name === 0x1f01) str = 'X-Svelte Browser WebGL2'; // GL_RENDERER
+        else if (name === 0x1f03) str = ''; // GL_EXTENSIONS
+        const strLen = str.length + 1;
+        const padBytes = (4 - (strLen % 4)) % 4;
+        const w = new BinaryWriter(32 + strLen + padBytes, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq);
+        w.writeCard32((strLen + padBytes) / 4);
+        w.writeCard32(0);
+        w.writeCard32(strLen);
+        for (let i = 0; i < 16; i++) w.writeCard8(0);
+        w.writeString(str);
+        w.writeCard8(0);
+        for (let i = 0; i < padBytes; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case 136: {
+        // IsEnabled: tag(4), cap(4)
+        const tag = reader.readCard32();
+        const cap = reader.readCard32();
+        const enabled = glxState.tagToContext.get(tag)?.webgl?.isEnabled(cap) ? 1 : 0;
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard32(enabled);
+        for (let i = 0; i < 20; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case 142: // Flush (void)
+      case GLX_OPCODES.WaitGL:
+      case GLX_OPCODES.WaitX:
       case GLX_OPCODES.ChangeDrawableAttributes:
-      case GLX_OPCODES.CreateContext:
-      case GLX_OPCODES.CreateNewContext:
-      case GLX_OPCODES.CreateContextAttribsARB:
-      case GLX_OPCODES.DestroyContext:
-      case GLX_OPCODES.SwapBuffers:
       case GLX_OPCODES.ClientInfo:
       case GLX_OPCODES.SetClientInfoARB:
       case GLX_OPCODES.SetClientInfo2ARB:
       case GLX_OPCODES.CreateWindow:
       case GLX_OPCODES.DestroyWindow: {
-        // Void requests - no reply required
-        server.addLog(`GLX: void request opcode=${minorOpcode}`, 'x11');
         return;
       }
 

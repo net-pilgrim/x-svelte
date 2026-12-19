@@ -12,6 +12,14 @@ if [ ! -d "${WINEPREFIX:-$HOME/.wine}" ]; then
   WINEDLLOVERRIDES="mscoree,mshtml=" wineboot -i >/dev/null 2>&1 || true
 fi
 
+# Ensure shared transfer directory exists and map Wine's Documents folder to it when empty
+FILES_DIR="${X_SVELTE_FILES_DIR:-$HOME/files}"
+mkdir -p "$FILES_DIR" 2>/dev/null || true
+WINE_DOCS="${WINEPREFIX:-$HOME/.wine}/drive_c/users/$(id -u -n 2>/dev/null || echo appuser)/Documents"
+if [ -d "$WINE_DOCS" ] && [ ! -L "$WINE_DOCS" ] && [ -z "$(ls -A "$WINE_DOCS" 2>/dev/null)" ]; then
+  rmdir "$WINE_DOCS" 2>/dev/null && ln -s "$FILES_DIR" "$WINE_DOCS" 2>/dev/null || true
+fi
+
 echo "=========================================================="
 echo "   X-Svelte In-Browser X11 Display Server Container"
 echo "=========================================================="

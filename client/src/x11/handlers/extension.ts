@@ -24,39 +24,38 @@ export const handleQueryBestSize = createHandler(
   }
 );
 
+const EXTENSIONS: Array<{ name: string; major: number; firstEvent: number; firstError: number }> = [
+  { name: 'SHAPE', major: 129, firstEvent: 64, firstError: 0 },
+  { name: 'RANDR', major: OPCODES.RandR, firstEvent: 65, firstError: 0 },
+  { name: 'XInputExtension', major: OPCODES.XInput, firstEvent: 66, firstError: 0 },
+  { name: 'XKEYBOARD', major: OPCODES.XKB, firstEvent: 85, firstError: 0 },
+  { name: 'GLX', major: OPCODES.GLX, firstEvent: 0, firstError: 150 },
+  { name: 'RENDER', major: OPCODES.Render, firstEvent: 0, firstError: 142 },
+  { name: 'BIG-REQUESTS', major: OPCODES.BigRequests, firstEvent: 0, firstError: 0 },
+  { name: 'XFIXES', major: OPCODES.XFixes, firstEvent: 90, firstError: 140 },
+  { name: 'SYNC', major: OPCODES.Sync, firstEvent: 92, firstError: 134 },
+];
+
 export const handleListExtensions = createHandler(
   OPCODES.ListExtensions,
   'ListExtensions',
   (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    // Report extensions "SHAPE" (5 bytes), "RANDR" (5 bytes), "XInputExtension" (15 bytes), "XKEYBOARD" (9 bytes), "GLX" (3 bytes), "RENDER" (6 bytes)
-    // String 1: 1 byte len + 5 bytes "SHAPE" = 6 bytes
-    // String 2: 1 byte len + 5 bytes "RANDR" = 6 bytes
-    // String 3: 1 byte len + 15 bytes "XInputExtension" = 16 bytes
-    // String 4: 1 byte len + 9 bytes "XKEYBOARD" = 10 bytes
-    // String 5: 1 byte len + 3 bytes "GLX" = 4 bytes
-    // String 6: 1 byte len + 6 bytes "RENDER" = 7 bytes
-    // Total string bytes = 49 bytes + 3 pad bytes = 52 bytes = 13 words
-    const w = new BinaryWriter(32 + 52, isLE);
+    let rawBytes = 0;
+    for (const ext of EXTENSIONS) rawBytes += 1 + ext.name.length;
+    const pad = (4 - (rawBytes % 4)) % 4;
+    const totalExtra = rawBytes + pad;
+
+    const w = new BinaryWriter(32 + totalExtra, isLE);
     w.writeCard8(1);
-    w.writeCard8(6); // nExtensions = 6
+    w.writeCard8(EXTENSIONS.length);
     w.writeCard16(seq);
-    w.writeCard32(13); // extra words = 13 (52 bytes)
+    w.writeCard32(totalExtra / 4);
     for (let i = 0; i < 24; i++) w.writeCard8(0);
-    w.writeCard8(5);
-    w.writeString('SHAPE');
-    w.writeCard8(5);
-    w.writeString('RANDR');
-    w.writeCard8(15);
-    w.writeString('XInputExtension');
-    w.writeCard8(9);
-    w.writeString('XKEYBOARD');
-    w.writeCard8(3);
-    w.writeString('GLX');
-    w.writeCard8(6);
-    w.writeString('RENDER');
-    w.writeCard8(0); // 3 bytes padding to 4-byte boundary
-    w.writeCard8(0);
-    w.writeCard8(0);
+    for (const ext of EXTENSIONS) {
+      w.writeCard8(ext.name.length);
+      w.writeString(ext.name);
+    }
+    for (let i = 0; i < pad; i++) w.writeCard8(0);
     server.sendToClient(client.id, w.toUint8Array());
   }
 );
@@ -69,96 +68,27 @@ export const handleQueryExtension = createHandler(
     reader.skip(2);
     const name = reader.readString(nameLen);
 
-    if (name === 'SHAPE') {
-      const w = new BinaryWriter(32, isLE);
-      w.writeCard8(1); // Reply
-      w.writeCard8(0);
-      w.writeCard16(seq);
-      w.writeCard32(0); // Extra length = 0
-      w.writeCard8(1); // present = 1
-      w.writeCard8(129); // major opcode = 129
-      w.writeCard8(64); // first event = 64
-      w.writeCard8(0); // first error = 0
-      for (let i = 0; i < 20; i++) w.writeCard8(0);
-      server.sendToClient(client.id, w.toUint8Array());
-      server.addLog(`QueryExtension "SHAPE" -> present (major=129)`, 'x11');
-      return;
-    }
-
-    if (name === 'RANDR') {
-      const w = new BinaryWriter(32, isLE);
-      w.writeCard8(1); // Reply
-      w.writeCard8(0);
-      w.writeCard16(seq);
-      w.writeCard32(0); // Extra length = 0
-      w.writeCard8(1); // present = 1
-      w.writeCard8(OPCODES.RandR); // major opcode = 140
-      w.writeCard8(65); // first event = 65 (RRScreenChangeNotify)
-      w.writeCard8(0); // first error = 0
-      for (let i = 0; i < 20; i++) w.writeCard8(0);
-      server.sendToClient(client.id, w.toUint8Array());
-      server.addLog(`QueryExtension "RANDR" -> present (major=140, firstEvent=65)`, 'x11');
-      return;
-    }
-
-    if (name === 'XInputExtension') {
-      const w = new BinaryWriter(32, isLE);
-      w.writeCard8(1); // Reply
-      w.writeCard8(0);
-      w.writeCard16(seq);
-      w.writeCard32(0); // Extra length = 0
-      w.writeCard8(1); // present = 1
-      w.writeCard8(OPCODES.XInput); // major opcode = 131
-      w.writeCard8(66); // first event = 66
-      w.writeCard8(0); // first error = 0
-      for (let i = 0; i < 20; i++) w.writeCard8(0);
-      server.sendToClient(client.id, w.toUint8Array());
-      server.addLog(`QueryExtension "XInputExtension" -> present (major=131, firstEvent=66)`, 'x11');
-      return;
-    }
-
-    if (name === 'XKEYBOARD') {
-      const w = new BinaryWriter(32, isLE);
-      w.writeCard8(1); // Reply
-      w.writeCard8(0);
-      w.writeCard16(seq);
-      w.writeCard32(0); // Extra length = 0
-      w.writeCard8(1); // present = 1
-      w.writeCard8(OPCODES.XKB); // major opcode = 137
-      w.writeCard8(85); // first event = 85
-      w.writeCard8(0); // first error = 0
-      for (let i = 0; i < 20; i++) w.writeCard8(0);
-      server.sendToClient(client.id, w.toUint8Array());
-      server.addLog(`QueryExtension "XKEYBOARD" -> present (major=137, firstEvent=85)`, 'x11');
-      return;
-    }
-
-    if (name === 'RENDER') {
-      const w = new BinaryWriter(32, isLE);
-      w.writeCard8(1); // Reply
-      w.writeCard8(0);
-      w.writeCard16(seq);
-      w.writeCard32(0); // Extra length = 0
-      w.writeCard8(1); // present = 1
-      w.writeCard8(OPCODES.Render); // major opcode = 139
-      w.writeCard8(0); // first event = 0
-      w.writeCard8(142); // first error = 142
-      for (let i = 0; i < 20; i++) w.writeCard8(0);
-      server.sendToClient(client.id, w.toUint8Array());
-      server.addLog(`QueryExtension "RENDER" -> present (major=139, firstError=142)`, 'x11');
-      return;
-    }
-
-    // Default: return present = 0
+    const ext = EXTENSIONS.find((e) => e.name === name);
     const w = new BinaryWriter(32, isLE);
-    w.writeCard8(1);
+    w.writeCard8(1); // Reply
     w.writeCard8(0);
     w.writeCard16(seq);
-    w.writeCard32(0);
+    w.writeCard32(0); // Extra length = 0
+    if (ext) {
+      w.writeCard8(1); // present = 1
+      w.writeCard8(ext.major);
+      w.writeCard8(ext.firstEvent);
+      w.writeCard8(ext.firstError);
+      for (let i = 0; i < 20; i++) w.writeCard8(0);
+      server.sendToClient(client.id, w.toUint8Array());
+      server.addLog(`QueryExtension "${name}" -> present (major=${ext.major})`, 'x11');
+      return;
+    }
+
     w.writeCard8(0); // present = 0
-    w.writeCard8(0); // major opcode
-    w.writeCard8(0); // first event
-    w.writeCard8(0); // first error
+    w.writeCard8(0);
+    w.writeCard8(0);
+    w.writeCard8(0);
     for (let i = 0; i < 20; i++) w.writeCard8(0);
     server.sendToClient(client.id, w.toUint8Array());
     server.addLog(`QueryExtension "${name}" -> not present`, 'x11');
@@ -174,8 +104,9 @@ export const handleRandR = createHandler(
     const cfgTime = (server.configTimestamp || now) & 0xffffffff;
     const width = server.screenWidth || 1920;
     const height = server.screenHeight || 1080;
-    const widthMm = Math.round((width * 25.4) / 96);
-    const heightMm = Math.round((height * 25.4) / 96);
+    const dpi = 96 * (server.dpr || 1);
+    const widthMm = Math.round((width * 25.4) / dpi);
+    const heightMm = Math.round((height * 25.4) / dpi);
 
     switch (minorOpcode) {
       case RANDR_OPCODES.QueryVersion: {
@@ -577,8 +508,105 @@ export const handleShape = createHandler(
       server.addLog('SHAPE ShapeQueryVersion -> 1.1', 'x11');
       return;
     }
-    // Void shape operations: Rectangles (1), Mask (2), Combine (3), Offset (4), SelectInput (6)
-    // Accept silently
+    if (minorOpcode === 1) {
+      // ShapeRectangles
+      const op = reader.readCard8();
+      const destKind = reader.readCard8();
+      reader.skip(2);
+      const destWinId = reader.readCard32();
+      const xOff = reader.readInt16();
+      const yOff = reader.readInt16();
+      if (destKind === 0) {
+        const win = server.windows.get(destWinId);
+        if (!win) return;
+        const topWin = server.getTopLevelWindow(win);
+        const offset = server.getDrawableOffset(win.id);
+        if (!topWin.shapeMaskCanvas || topWin.shapeMaskCanvas.width !== topWin.width || topWin.shapeMaskCanvas.height !== topWin.height) {
+          const maskCanvas = document.createElement('canvas');
+          maskCanvas.width = Math.max(1, topWin.width);
+          maskCanvas.height = Math.max(1, topWin.height);
+          topWin.shapeMaskCanvas = maskCanvas;
+        }
+        const mCtx = topWin.shapeMaskCanvas.getContext('2d')!;
+        mCtx.save();
+        if (op === 0) mCtx.clearRect(0, 0, topWin.shapeMaskCanvas.width, topWin.shapeMaskCanvas.height);
+        mCtx.globalCompositeOperation = op === 3 ? 'destination-out' : 'source-over';
+        mCtx.fillStyle = '#ffffff';
+        while (reader.remaining() >= 8) {
+          const rx = reader.readInt16();
+          const ry = reader.readInt16();
+          const rw = reader.readCard16();
+          const rh = reader.readCard16();
+          mCtx.fillRect(offset.x + xOff + rx, offset.y + yOff + ry, rw, rh);
+        }
+        mCtx.restore();
+        topWin.shaped = true;
+        win.shaped = true;
+        server.applyShapeMask(topWin);
+        server.windows = new Map(server.windows);
+        server.notifyGeomChange?.();
+      }
+      return;
+    }
+
+    if (minorOpcode === 2) {
+      // ShapeMask
+      const op = reader.readCard8();
+      const destKind = reader.readCard8();
+      reader.skip(2);
+      const destWinId = reader.readCard32();
+      const xOff = reader.readInt16();
+      const yOff = reader.readInt16();
+      const srcBitmap = reader.readCard32();
+
+      if (destKind === 0) {
+        const win = server.windows.get(destWinId);
+        if (!win) return;
+        const topWin = server.getTopLevelWindow(win);
+        const offset = server.getDrawableOffset(win.id);
+
+        if (srcBitmap === 0) {
+          topWin.shaped = false;
+          win.shaped = false;
+          topWin.shapeMask = 0;
+          topWin.shapeMaskCanvas = undefined;
+        } else {
+          const srcPix = server.pixmaps.get(srcBitmap);
+          if (srcPix && srcPix.canvas) {
+            if (!topWin.shapeMaskCanvas || topWin.shapeMaskCanvas.width !== topWin.width || topWin.shapeMaskCanvas.height !== topWin.height) {
+              const maskCanvas = document.createElement('canvas');
+              maskCanvas.width = Math.max(1, topWin.width);
+              maskCanvas.height = Math.max(1, topWin.height);
+              topWin.shapeMaskCanvas = maskCanvas;
+            }
+            const mCtx = topWin.shapeMaskCanvas.getContext('2d')!;
+            mCtx.save();
+            if (op === 0) {
+              mCtx.clearRect(0, 0, topWin.shapeMaskCanvas.width, topWin.shapeMaskCanvas.height);
+              mCtx.globalCompositeOperation = 'source-over';
+            } else if (op === 2) {
+              mCtx.globalCompositeOperation = 'destination-in';
+            } else if (op === 3) {
+              mCtx.globalCompositeOperation = 'destination-out';
+            } else {
+              mCtx.globalCompositeOperation = 'source-over';
+            }
+            mCtx.drawImage(srcPix.canvas, offset.x + xOff, offset.y + yOff);
+            mCtx.restore();
+
+            topWin.shaped = true;
+            win.shaped = true;
+            topWin.shapeMask = srcBitmap;
+            server.applyShapeMask(topWin);
+          }
+        }
+        server.windows = new Map(server.windows);
+        server.notifyGeomChange?.();
+      }
+      return;
+    }
+
+    // Other void shape operations: Combine (3), Offset (4), SelectInput (6)
   }
 );
 
@@ -699,7 +727,25 @@ export const handleXInput = createHandler(
       }
 
       case XINPUT_OPCODES.SelectEvents: {
-        // Void reply
+        const winId = reader.readCard32();
+        const numMasks = reader.readCard16();
+        reader.skip(2);
+        let wantsRawMotion = false;
+        for (let i = 0; i < numMasks; i++) {
+          if (reader.remaining() < 4) break;
+          const _deviceId = reader.readCard16();
+          const maskLen = reader.readCard16(); // in 4-byte units
+          const maskBytes = reader.readBytes(Math.min(maskLen * 4, reader.remaining()));
+          // XI_RawMotion = event type 17 -> byte 2, bit 1 (0x02)
+          if (maskBytes.length > 2 && (maskBytes[2] & 0x02) !== 0) {
+            wantsRawMotion = true;
+          }
+        }
+        if (wantsRawMotion) {
+          server.xiRawMotionClients.add(client.id);
+        } else if (winId === server.rootWindowId) {
+          server.xiRawMotionClients.delete(client.id);
+        }
         return;
       }
 
@@ -1060,6 +1106,292 @@ export const handleXKB = createHandler(
   }
 );
 
+interface XFixesRect { x: number; y: number; w: number; h: number }
+interface ExtRuntimeState {
+  regions: Map<number, XFixesRect[]>;
+  counters: Map<number, bigint>;
+  fences: Map<number, boolean>;
+}
+const extStates = new WeakMap<object, ExtRuntimeState>();
+function getExtState(server: object): ExtRuntimeState {
+  let s = extStates.get(server);
+  if (!s) {
+    s = { regions: new Map(), counters: new Map(), fences: new Map() };
+    extStates.set(server, s);
+  }
+  return s;
+}
+
+export const handleBigRequests = createHandler(
+  OPCODES.BigRequests,
+  'BigRequests',
+  (server, { client, dataByte, seq, isLE }) => {
+    if (dataByte === 0) {
+      // BigReqEnable -> max request length in 4-byte words (16 MB)
+      const w = new BinaryWriter(32, isLE);
+      w.writeCard8(1);
+      w.writeCard8(0);
+      w.writeCard16(seq);
+      w.writeCard32(0);
+      w.writeCard32(4194303);
+      for (let i = 0; i < 20; i++) w.writeCard8(0);
+      server.sendToClient(client.id, w.toUint8Array());
+    }
+  }
+);
+
+export const handleXFixes = createHandler(
+  OPCODES.XFixes,
+  'XFixes',
+  (server, { client, dataByte, reader, seq, isLE }) => {
+    const ext = getExtState(server);
+    switch (dataByte) {
+      case 0: {
+        // QueryVersion -> 5.0
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1);
+        w.writeCard8(0);
+        w.writeCard16(seq);
+        w.writeCard32(0);
+        w.writeCard32(5);
+        w.writeCard32(0);
+        for (let i = 0; i < 16; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      case 4: {
+        // GetCursorImage -> 1x1 transparent cursor
+        const w = new BinaryWriter(36, isLE);
+        w.writeCard8(1);
+        w.writeCard8(0);
+        w.writeCard16(seq);
+        w.writeCard32(1);
+        w.writeInt16(Math.round(server.rootPointerX));
+        w.writeInt16(Math.round(server.rootPointerY));
+        w.writeCard16(1);
+        w.writeCard16(1);
+        w.writeCard16(0);
+        w.writeCard16(0);
+        w.writeCard32(1); // cursor_serial
+        for (let i = 0; i < 8; i++) w.writeCard8(0);
+        w.writeCard32(0); // ARGB pixel
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      case 5: {
+        // CreateRegion
+        const rid = reader.readCard32();
+        const rects: XFixesRect[] = [];
+        while (reader.remaining() >= 8) {
+          rects.push({ x: reader.readInt16(), y: reader.readInt16(), w: reader.readCard16(), h: reader.readCard16() });
+        }
+        ext.regions.set(rid, rects);
+        return;
+      }
+      case 7: {
+        // CreateRegionFromWindow
+        const rid = reader.readCard32();
+        const wid = reader.readCard32();
+        const win = server.windows.get(wid);
+        ext.regions.set(rid, win ? [{ x: 0, y: 0, w: win.width, h: win.height }] : []);
+        return;
+      }
+      case 10: {
+        ext.regions.delete(reader.readCard32());
+        return;
+      }
+      case 11: {
+        // SetRegion
+        const rid = reader.readCard32();
+        const rects: XFixesRect[] = [];
+        while (reader.remaining() >= 8) {
+          rects.push({ x: reader.readInt16(), y: reader.readInt16(), w: reader.readCard16(), h: reader.readCard16() });
+        }
+        ext.regions.set(rid, rects);
+        return;
+      }
+      case 12: {
+        // CopyRegion
+        const src = reader.readCard32();
+        const dst = reader.readCard32();
+        ext.regions.set(dst, [...(ext.regions.get(src) || [])]);
+        return;
+      }
+      case 19: {
+        // FetchRegion
+        const rid = reader.readCard32();
+        const rects = ext.regions.get(rid) || [];
+        let minX = 0, minY = 0, maxX = 0, maxY = 0;
+        if (rects.length > 0) {
+          minX = rects[0].x; minY = rects[0].y;
+          maxX = rects[0].x + rects[0].w; maxY = rects[0].y + rects[0].h;
+          for (const r of rects) {
+            minX = Math.min(minX, r.x); minY = Math.min(minY, r.y);
+            maxX = Math.max(maxX, r.x + r.w); maxY = Math.max(maxY, r.y + r.h);
+          }
+        }
+        const w = new BinaryWriter(32 + rects.length * 8, isLE);
+        w.writeCard8(1);
+        w.writeCard8(0);
+        w.writeCard16(seq);
+        w.writeCard32(rects.length * 2);
+        w.writeInt16(minX);
+        w.writeInt16(minY);
+        w.writeCard16(Math.max(0, maxX - minX));
+        w.writeCard16(Math.max(0, maxY - minY));
+        for (let i = 0; i < 16; i++) w.writeCard8(0);
+        for (const r of rects) {
+          w.writeInt16(r.x); w.writeInt16(r.y); w.writeCard16(r.w); w.writeCard16(r.h);
+        }
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      case 24: {
+        // GetCursorName
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        for (let i = 0; i < 24; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      case 25: {
+        // GetCursorImageAndName
+        const w = new BinaryWriter(36, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(1);
+        w.writeInt16(Math.round(server.rootPointerX));
+        w.writeInt16(Math.round(server.rootPointerY));
+        w.writeCard16(1); w.writeCard16(1); w.writeCard16(0); w.writeCard16(0);
+        w.writeCard32(1); // cursor_serial
+        w.writeCard32(0); // cursor_atom
+        w.writeCard16(0); // nbytes
+        w.writeCard16(0);
+        w.writeCard32(0); // pixel
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      default:
+        // Void XFIXES ops (SelectSelectionInput, SetWindowShapeRegion, SetPictureClipRegion, HideCursor, ShowCursor, etc.)
+        return;
+    }
+  }
+);
+
+export const handleSync = createHandler(
+  OPCODES.Sync,
+  'Sync',
+  (server, { client, dataByte, reader, seq, isLE }) => {
+    const ext = getExtState(server);
+    switch (dataByte) {
+      case 0: {
+        // Initialize -> 3.1
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard8(3); // major
+        w.writeCard8(1); // minor
+        for (let i = 0; i < 22; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      case 1: {
+        // ListSystemCounters -> 0
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard32(0); // nCounters
+        for (let i = 0; i < 20; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      case 2:
+      case 3: {
+        // CreateCounter / SetCounter
+        const cid = reader.readCard32();
+        const hi = BigInt(reader.readInt32());
+        const lo = BigInt(reader.readCard32());
+        ext.counters.set(cid, (hi << 32n) | lo);
+        return;
+      }
+      case 4: {
+        // ChangeCounter
+        const cid = reader.readCard32();
+        const hi = BigInt(reader.readInt32());
+        const lo = BigInt(reader.readCard32());
+        const cur = ext.counters.get(cid) ?? 0n;
+        ext.counters.set(cid, cur + ((hi << 32n) | lo));
+        return;
+      }
+      case 5: {
+        // QueryCounter
+        const cid = reader.readCard32();
+        const val = ext.counters.get(cid) ?? 0n;
+        const hi = Number(BigInt.asIntN(32, val >> 32n));
+        const lo = Number(val & 0xffffffffn);
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeInt32(hi);
+        w.writeCard32(lo);
+        for (let i = 0; i < 16; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      case 6: {
+        ext.counters.delete(reader.readCard32());
+        return;
+      }
+      case 10: {
+        // QueryAlarm
+        const w = new BinaryWriter(40, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(2);
+        for (let i = 0; i < 32; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      case 13: {
+        // GetPriority
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeInt32(0);
+        for (let i = 0; i < 20; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      case 14: {
+        // CreateFence
+        reader.skip(4); // drawable
+        const fid = reader.readCard32();
+        const triggered = reader.readCard8() !== 0;
+        ext.fences.set(fid, triggered);
+        return;
+      }
+      case 15: {
+        ext.fences.set(reader.readCard32(), true);
+        return;
+      }
+      case 16: {
+        ext.fences.set(reader.readCard32(), false);
+        return;
+      }
+      case 17: {
+        ext.fences.delete(reader.readCard32());
+        return;
+      }
+      case 18: {
+        // QueryFence
+        const fid = reader.readCard32();
+        const triggered = ext.fences.get(fid) ? 1 : 0;
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard8(triggered);
+        for (let i = 0; i < 23; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+      default:
+        // Void SYNC ops (Await, CreateAlarm, ChangeAlarm, DestroyAlarm, SetPriority, AwaitFence)
+        return;
+    }
+  }
+);
+
 export const extensionHandlers = [
   handleQueryBestSize,
   handleListExtensions,
@@ -1068,4 +1400,7 @@ export const extensionHandlers = [
   handleShape,
   handleXInput,
   handleXKB,
+  handleBigRequests,
+  handleXFixes,
+  handleSync,
 ];

@@ -1,17 +1,24 @@
 package main
 
 import (
+	"compress/flate"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,33 +29,192 @@ import (
 )
 
 const (
-	MsgConnect    byte = 1
-	MsgData       byte = 2
-	MsgDisconnect byte = 3
+	MsgConnect     byte = 1
+	MsgData        byte = 2
+	MsgDisconnect  byte = 3
+	MsgAck         byte = 4
+	MsgCheckpoint  byte = 5
+	MsgRestore     byte = 6
+	MsgWalFrame    byte = 7
+	MsgRestoreDone byte = 8
+
+	sessionCookieName = "x_svelte_sid"
+	maxWalBytes             = 32 * 1024 * 1024
+	maxInFlightUnackedBytes = 2 * 1024 * 1024
+	glxSwapPaceInterval     = 16 * time.Millisecond
+	maxWsMessageBytes       = 64 * 1024 * 1024
+	maxUploadBytes    = 100 * 1024 * 1024
+	wsWriteWait       = 15 * time.Second
+	wsPongWait        = 75 * time.Second
+	wsPingPeriod      = 30 * time.Second
 )
 
-type Hub struct {
-	mu           sync.RWMutex
-	writeMu      sync.Mutex
-	browserConns map[*websocket.Conn]bool
-	x11Clients   map[uint32]net.Conn
-	nextClientID uint32
+type walEntry struct {
+	seq  uint64
+	data []byte
 }
 
-var hub = &Hub{
-	browserConns: make(map[*websocket.Conn]bool),
-	x11Clients:   make(map[uint32]net.Conn),
+type Hub struct {
+	mu              sync.RWMutex
+	writeMu         sync.Mutex
+	walCond         *sync.Cond
+	browserConns    map[*websocket.Conn]bool
+	x11Clients      map[uint32]net.Conn
+	nextClientID    uint32
+	ownerSessionID  string
+	wal             []walEntry
+	walBytes        int
+	walSeq          uint64
+	lastAckedWalSeq uint64
+	checkpointSeq   uint64
+	checkpointData  []byte
+}
+
+var hub = newHub()
+var allowedOrigins []string
+
+func newHub() *Hub {
+	h := &Hub{
+		browserConns: make(map[*websocket.Conn]bool),
+		x11Clients:   make(map[uint32]net.Conn),
+	}
+	h.walCond = sync.NewCond(&h.mu)
+	return h
+}
+
+func isLoopbackHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return hostport
+}
+
+func isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func checkOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Non-browser clients (CLI/tests) omit Origin; browsers always send it on WS upgrade.
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	for _, allowed := range allowedOrigins {
+		if strings.EqualFold(origin, allowed) {
+			return true
+		}
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	if isLoopbackHost(u.Hostname()) && isLoopbackHost(hostOnly(r.Host)) {
+		return true
+	}
+	return false
+}
+
+func checkSameOriginAPI(r *http.Request) bool {
+	if r.Header.Get("Origin") != "" {
+		return checkOrigin(r)
+	}
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return false
+	}
+	return true
+}
+
+func isValidSessionID(sid string) bool {
+	if len(sid) < 32 || len(sid) > 128 {
+		return false
+	}
+	_, err := hex.DecodeString(sid)
+	return err == nil
+}
+
+func readSessionCookie(r *http.Request) string {
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil || !isValidSessionID(c.Value) {
+		return ""
+	}
+	return c.Value
+}
+
+func ensureSessionCookie(w http.ResponseWriter, r *http.Request) string {
+	if sid := readSessionCookie(r); sid != "" {
+		return sid
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		log.Printf("[Session] Failed to generate session ID: %v", err)
+		return ""
+	}
+	sid := hex.EncodeToString(raw)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sid,
+		Path:     "/",
+		MaxAge:   86400 * 30,
+		HttpOnly: true,
+		Secure:   isHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+	return sid
 }
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin:       checkOrigin,
+	EnableCompression: true,
 }
 
-func (h *Hub) registerBrowser(conn *websocket.Conn) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (h *Hub) resetSessionLocked(preserveOwner bool) {
+	for id, xConn := range h.x11Clients {
+		delete(h.x11Clients, id)
+		_ = xConn.Close()
+	}
+	h.wal = nil
+	h.walBytes = 0
+	h.checkpointData = nil
+	if preserveOwner {
+		h.checkpointSeq = h.walSeq
+		h.lastAckedWalSeq = h.walSeq
+	} else {
+		h.walSeq = 0
+		h.lastAckedWalSeq = 0
+		h.checkpointSeq = 0
+		h.ownerSessionID = ""
+	}
+	h.walCond.Broadcast()
+}
 
-	// Ensure single active browser: close any previous browser sessions with custom code 4001
+func (h *Hub) registerBrowser(conn *websocket.Conn, sessionID string) error {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+
+	h.mu.Lock()
+	if sessionID != "" && h.ownerSessionID != "" && h.ownerSessionID != sessionID && len(h.browserConns) > 0 {
+		h.mu.Unlock()
+		_ = conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(4003, "Session owned by another browser"),
+			time.Now().Add(time.Second),
+		)
+		_ = conn.Close()
+		return fmt.Errorf("session owned by another browser")
+	}
+
+	canRestore := sessionID != "" &&
+		h.ownerSessionID == sessionID &&
+		(len(h.x11Clients) > 0 || len(h.checkpointData) > 0 || len(h.wal) > 0)
+
+	// Ensure single active browser: close any previous browser tabs with custom code 4001
 	for oldConn := range h.browserConns {
 		delete(h.browserConns, oldConn)
 		_ = oldConn.WriteControl(
@@ -58,17 +224,73 @@ func (h *Hub) registerBrowser(conn *websocket.Conn) {
 		)
 		_ = oldConn.Close()
 	}
-	h.browserConns[conn] = true
-	log.Printf("[Hub] Active browser session connected (single-session enforced)")
 
-	// Close orphaned X11 clients from prior browser sessions since new browser starts with empty window tree
-	if len(h.x11Clients) > 0 {
-		log.Printf("[Hub] Resetting %d orphaned X11 clients from prior session", len(h.x11Clients))
-		for id, xConn := range h.x11Clients {
-			delete(h.x11Clients, id)
-			_ = xConn.Close()
+	if canRestore {
+		cpSeq := h.checkpointSeq
+		ackSeq := h.lastAckedWalSeq
+		curSeq := h.walSeq
+		cpData := make([]byte, len(h.checkpointData))
+		copy(cpData, h.checkpointData)
+		replay := make([]walEntry, 0, len(h.wal))
+		for _, e := range h.wal {
+			if e.seq > cpSeq {
+				replay = append(replay, e)
+			}
 		}
+		h.mu.Unlock()
+
+		// Send MsgRestore + WAL tail + MsgRestoreDone before admitting live frames.
+		restorePkt := make([]byte, 1+8+8+len(cpData))
+		restorePkt[0] = MsgRestore
+		binary.BigEndian.PutUint64(restorePkt[1:9], cpSeq)
+		binary.BigEndian.PutUint64(restorePkt[9:17], ackSeq)
+		copy(restorePkt[17:], cpData)
+		if err := conn.WriteMessage(websocket.BinaryMessage, restorePkt); err != nil {
+			_ = conn.Close()
+			return err
+		}
+
+		for _, e := range replay {
+			walPkt := make([]byte, 1+8+len(e.data))
+			walPkt[0] = MsgWalFrame
+			binary.BigEndian.PutUint64(walPkt[1:9], e.seq)
+			copy(walPkt[9:], e.data)
+			if err := conn.WriteMessage(websocket.BinaryMessage, walPkt); err != nil {
+				_ = conn.Close()
+				return err
+			}
+		}
+
+		donePkt := make([]byte, 1+8)
+		donePkt[0] = MsgRestoreDone
+		binary.BigEndian.PutUint64(donePkt[1:9], curSeq)
+		if err := conn.WriteMessage(websocket.BinaryMessage, donePkt); err != nil {
+			_ = conn.Close()
+			return err
+		}
+
+		h.mu.Lock()
+		h.browserConns[conn] = true
+		h.walCond.Broadcast()
+		h.mu.Unlock()
+		log.Printf("[Hub] Restored session for browser (cpSeq=%d, ackSeq=%d, walReplay=%d, clients=%d)",
+			cpSeq, ackSeq, len(replay), len(h.x11Clients))
+		return nil
 	}
+
+	// Fresh session or different browser after prior browser disconnected: reset orphaned X11 clients.
+	if len(h.x11Clients) > 0 || len(h.checkpointData) > 0 || len(h.wal) > 0 {
+		log.Printf("[Hub] Resetting %d orphaned X11 clients for fresh session", len(h.x11Clients))
+		h.resetSessionLocked(false)
+	}
+	if sessionID != "" {
+		h.ownerSessionID = sessionID
+	}
+	h.browserConns[conn] = true
+	h.walCond.Broadcast()
+	h.mu.Unlock()
+	log.Printf("[Hub] Active browser session connected (single-session enforced)")
+	return nil
 }
 
 func (h *Hub) unregisterBrowser(conn *websocket.Conn) {
@@ -76,24 +298,110 @@ func (h *Hub) unregisterBrowser(conn *websocket.Conn) {
 	defer h.mu.Unlock()
 	delete(h.browserConns, conn)
 	_ = conn.Close()
-	log.Printf("[Hub] Browser disconnected (total browsers: %d)", len(h.browserConns))
+	h.walCond.Broadcast()
+	log.Printf("[Hub] Browser disconnected (total browsers: %d, live x11 clients preserved: %d)",
+		len(h.browserConns), len(h.x11Clients))
 }
 
-func (h *Hub) broadcastToBrowsers(data []byte) {
+func (h *Hub) handleAck(walSeq uint64) {
+	h.mu.Lock()
+	if walSeq > h.lastAckedWalSeq {
+		h.lastAckedWalSeq = walSeq
+		h.walCond.Broadcast()
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) handleCheckpoint(walSeq uint64, data []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if walSeq < h.checkpointSeq {
+		return
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	h.checkpointData = cp
+	h.checkpointSeq = walSeq
+	if walSeq > h.lastAckedWalSeq {
+		h.lastAckedWalSeq = walSeq
+	}
+
+	// Truncate WAL entries covered by this checkpoint
+	keepIdx := 0
+	for keepIdx < len(h.wal) && h.wal[keepIdx].seq <= walSeq {
+		h.walBytes -= len(h.wal[keepIdx].data)
+		keepIdx++
+	}
+	if keepIdx > 0 {
+		remaining := make([]walEntry, len(h.wal)-keepIdx)
+		copy(remaining, h.wal[keepIdx:])
+		h.wal = remaining
+	}
+	if h.walBytes < 0 {
+		h.walBytes = 0
+	}
+	h.walCond.Broadcast()
+}
+
+func (h *Hub) unackedBytesLocked() int {
+	total := 0
+	for i := len(h.wal) - 1; i >= 0; i-- {
+		if h.wal[i].seq <= h.lastAckedWalSeq {
+			break
+		}
+		total += len(h.wal[i].data)
+	}
+	return total
+}
+
+func (h *Hub) recordAndBroadcast(clientID uint32, data []byte, allowBackpressure bool) {
+	// Apply TCP backpressure when disconnected & WAL is full, OR when a slow browser has >2MB unacked in flight.
+	if allowBackpressure {
+		h.mu.Lock()
+		for h.ownerSessionID != "" {
+			if _, alive := h.x11Clients[clientID]; !alive {
+				h.mu.Unlock()
+				return
+			}
+			disconnectedFull := len(h.browserConns) == 0 && h.walBytes >= maxWalBytes
+			slowBrowserFull := len(h.browserConns) > 0 && h.unackedBytesLocked() >= maxInFlightUnackedBytes
+			if !disconnectedFull && !slowBrowserFull {
+				break
+			}
+			h.walCond.Wait()
+		}
+		h.mu.Unlock()
+	}
+
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 
-	h.mu.RLock()
+	h.mu.Lock()
+	if h.ownerSessionID != "" {
+		h.walSeq++
+		entryData := make([]byte, len(data))
+		copy(entryData, data)
+		h.wal = append(h.wal, walEntry{seq: h.walSeq, data: entryData})
+		h.walBytes += len(entryData)
+		// Cap WAL in memory if a connected client is not checkpointing.
+		for len(h.browserConns) > 0 && h.walBytes > maxWalBytes && len(h.wal) > 1 {
+			h.walBytes -= len(h.wal[0].data)
+			h.wal = h.wal[1:]
+		}
+	}
+
 	conns := make([]*websocket.Conn, 0, len(h.browserConns))
 	for conn := range h.browserConns {
 		conns = append(conns, conn)
 	}
-	h.mu.RUnlock()
+	h.mu.Unlock()
 
 	for _, conn := range conns {
+		_ = conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
 		err := conn.WriteMessage(websocket.BinaryMessage, data)
 		if err != nil {
-			log.Printf("[Hub] Error writing to browser: %v", err)
+			log.Printf("[Hub] Error writing to browser (closing slow/dead socket): %v", err)
+			_ = conn.Close()
 		}
 	}
 }
@@ -109,7 +417,7 @@ func (h *Hub) registerX11Client(conn net.Conn) uint32 {
 	msg := make([]byte, 5)
 	msg[0] = MsgConnect
 	binary.BigEndian.PutUint32(msg[1:5], id)
-	h.broadcastToBrowsers(msg)
+	h.recordAndBroadcast(id, msg, false)
 	return id
 }
 
@@ -119,6 +427,7 @@ func (h *Hub) unregisterX11Client(id uint32) {
 	if exists {
 		delete(h.x11Clients, id)
 		_ = conn.Close()
+		h.walCond.Broadcast()
 	}
 	h.mu.Unlock()
 
@@ -127,7 +436,7 @@ func (h *Hub) unregisterX11Client(id uint32) {
 		msg := make([]byte, 5)
 		msg[0] = MsgDisconnect
 		binary.BigEndian.PutUint32(msg[1:5], id)
-		h.broadcastToBrowsers(msg)
+		h.recordAndBroadcast(id, msg, false)
 	}
 }
 
@@ -144,9 +453,120 @@ func (h *Hub) sendToX11Client(id uint32, payload []byte) {
 	}
 }
 
+// x11SwapDetector walks X11 client request headers without modifying the byte stream,
+// returning true when a read chunk contains at least one GLX SwapBuffers (major=143, minor=11).
+type x11SwapDetector struct {
+	handshakeDone bool
+	isLE          bool
+	hdrBuf        [12]byte
+	hdrLen        int
+	skipBytes     int
+}
+
+func (d *x11SwapDetector) feed(chunk []byte) bool {
+	sawSwap := false
+	i := 0
+	for i < len(chunk) {
+		if d.skipBytes > 0 {
+			n := len(chunk) - i
+			if n > d.skipBytes {
+				n = d.skipBytes
+			}
+			d.skipBytes -= n
+			i += n
+			continue
+		}
+
+		if !d.handshakeDone {
+			need := 12 - d.hdrLen
+			n := len(chunk) - i
+			if n > need {
+				n = need
+			}
+			copy(d.hdrBuf[d.hdrLen:], chunk[i:i+n])
+			d.hdrLen += n
+			i += n
+			if d.hdrLen < 12 {
+				break
+			}
+			d.isLE = d.hdrBuf[0] != 0x42
+			var authNameLen, authDataLen uint16
+			if d.isLE {
+				authNameLen = binary.LittleEndian.Uint16(d.hdrBuf[6:8])
+				authDataLen = binary.LittleEndian.Uint16(d.hdrBuf[8:10])
+			} else {
+				authNameLen = binary.BigEndian.Uint16(d.hdrBuf[6:8])
+				authDataLen = binary.BigEndian.Uint16(d.hdrBuf[8:10])
+			}
+			padName := int((authNameLen + 3) &^ 3)
+			padData := int((authDataLen + 3) &^ 3)
+			d.skipBytes = padName + padData
+			d.hdrLen = 0
+			d.handshakeDone = true
+			continue
+		}
+
+		// Read 4-byte X11 request header (or 8-byte BIG-REQUESTS header when lengthWords==0)
+		targetHdr := 4
+		if d.hdrLen >= 4 {
+			targetHdr = 8
+		}
+		need := targetHdr - d.hdrLen
+		n := len(chunk) - i
+		if n > need {
+			n = need
+		}
+		copy(d.hdrBuf[d.hdrLen:], chunk[i:i+n])
+		d.hdrLen += n
+		i += n
+		if d.hdrLen < 4 {
+			break
+		}
+
+		var lenWords uint16
+		if d.isLE {
+			lenWords = binary.LittleEndian.Uint16(d.hdrBuf[2:4])
+		} else {
+			lenWords = binary.BigEndian.Uint16(d.hdrBuf[2:4])
+		}
+
+		var totalBytes int
+		if lenWords == 0 {
+			if d.hdrLen < 8 {
+				continue // need 4 more bytes for BIG-REQUESTS length
+			}
+			var extWords uint32
+			if d.isLE {
+				extWords = binary.LittleEndian.Uint32(d.hdrBuf[4:8])
+			} else {
+				extWords = binary.BigEndian.Uint32(d.hdrBuf[4:8])
+			}
+			if extWords < 2 {
+				d.hdrLen = 0
+				break
+			}
+			totalBytes = int(extWords) * 4
+			d.skipBytes = totalBytes - 8
+		} else {
+			totalBytes = int(lenWords) * 4
+			d.skipBytes = totalBytes - 4
+		}
+
+		if d.hdrBuf[0] == 143 && d.hdrBuf[1] == 11 {
+			sawSwap = true
+		}
+		d.hdrLen = 0
+	}
+	return sawSwap
+}
+
 func handleX11Connection(conn net.Conn) {
 	clientID := hub.registerX11Client(conn)
 	defer hub.unregisterX11Client(clientID)
+
+	var swapDetector x11SwapDetector
+	var lastSwapAt time.Time
+	smallBufApplied := false
 
 	buf := make([]byte, 65536)
 	for {
@@ -157,7 +577,26 @@ func handleX11Connection(conn net.Conn) {
 			packet[0] = MsgData
 			binary.BigEndian.PutUint32(packet[1:5], clientID)
 			copy(packet[5:], buf[:n])
-			hub.broadcastToBrowsers(packet)
+			hub.recordAndBroadcast(clientID, packet, true)
+
+			// Pace uncapped indirect GLX SwapBuffers loops to ~60Hz so motion stays smooth and CPU stays low
+			if swapDetector.feed(buf[:n]) {
+				if !smallBufApplied {
+					smallBufApplied = true
+					if uc, ok := conn.(*net.UnixConn); ok {
+						_ = uc.SetReadBuffer(4096)
+					} else if tc, ok := conn.(*net.TCPConn); ok {
+						_ = tc.SetReadBuffer(4096)
+					}
+				}
+				now := time.Now()
+				if !lastSwapAt.IsZero() {
+					if wait := glxSwapPaceInterval - now.Sub(lastSwapAt); wait > 0 {
+						time.Sleep(wait)
+					}
+				}
+				lastSwapAt = time.Now()
+			}
 		}
 		if err != nil {
 			if err != io.EOF {
@@ -169,13 +608,46 @@ func handleX11Connection(conn net.Conn) {
 }
 
 func handleWS(w http.ResponseWriter, r *http.Request) {
+	sessionID := readSessionCookie(r)
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("[WS] Upgrade error: %v", err)
 		return
 	}
-	hub.registerBrowser(ws)
+	ws.SetReadLimit(maxWsMessageBytes)
+	ws.EnableWriteCompression(true)
+	_ = ws.SetCompressionLevel(flate.BestSpeed)
+	_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
+	if err := hub.registerBrowser(ws, sessionID); err != nil {
+		log.Printf("[WS] Session rejected: %v", err)
+		return
+	}
 	defer hub.unregisterBrowser(ws)
+
+	stopPing := make(chan struct{})
+	defer close(stopPing)
+	go func() {
+		ticker := time.NewTicker(wsPingPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				hub.writeMu.Lock()
+				_ = ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
+				err := ws.WriteMessage(websocket.PingMessage, nil)
+				hub.writeMu.Unlock()
+				if err != nil {
+					_ = ws.Close()
+					return
+				}
+			case <-stopPing:
+				return
+			}
+		}
+	}()
 
 	for {
 		msgType, data, err := ws.ReadMessage()
@@ -187,14 +659,21 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 
 		op := data[0]
-		targetClientID := binary.BigEndian.Uint32(data[1:5])
-		payload := data[5:]
-
 		switch op {
 		case MsgData:
-			hub.sendToX11Client(targetClientID, payload)
+			targetClientID := binary.BigEndian.Uint32(data[1:5])
+			hub.sendToX11Client(targetClientID, data[5:])
 		case MsgDisconnect:
+			targetClientID := binary.BigEndian.Uint32(data[1:5])
 			hub.unregisterX11Client(targetClientID)
+		case MsgAck:
+			if len(data) >= 9 {
+				hub.handleAck(binary.BigEndian.Uint64(data[1:9]))
+			}
+		case MsgCheckpoint:
+			if len(data) >= 9 {
+				hub.handleCheckpoint(binary.BigEndian.Uint64(data[1:9]), data[9:])
+			}
 		}
 	}
 }
@@ -206,6 +685,10 @@ var (
 
 func handleLaunch(displayNum int) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !checkSameOriginAPI(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
 		app := r.URL.Query().Get("app")
 		if app == "" {
 			http.Error(w, "missing app param", http.StatusBadRequest)
@@ -283,6 +766,10 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 			fmt.Sprintf("DISPLAY=:%d", displayNum),
 			"WINEDEBUG=-all",
 		)
+		if app == "glxgears" {
+			// Offload legacy GL 1.x apps to browser WebGL2 via Indirect GLX
+			cmdEnv = append(cmdEnv, "LIBGL_ALWAYS_INDIRECT=1")
+		}
 		if os.Getenv("WINEPREFIX") == "" {
 			if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
 				cmdEnv = append(cmdEnv, "WINEPREFIX="+filepath.Join(homeDir, ".wine"))
@@ -339,6 +826,261 @@ func handleLaunch(displayNum int) http.HandlerFunc {
 	}
 }
 
+type fileEntry struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	IsDir   bool   `json:"is_dir"`
+	ModTime int64  `json:"mod_time"`
+}
+
+func resolveFilesRoot(dir string) (string, error) {
+	if dir == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dir = filepath.Join(home, "files")
+		} else {
+			dir = "/tmp/x-svelte-files"
+		}
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	return real, nil
+}
+
+func isWithinRoot(root, candidate string) bool {
+	return candidate == root || strings.HasPrefix(candidate, root+string(filepath.Separator))
+}
+
+func resolveSafePath(root, rel string) (string, error) {
+	if strings.ContainsRune(rel, '\x00') {
+		return "", fmt.Errorf("invalid path")
+	}
+	rel = strings.ReplaceAll(rel, "\\", "/")
+	rel = strings.TrimLeft(rel, "/")
+	cleaned := filepath.Clean(rel)
+	if cleaned == "." || cleaned == "" {
+		return root, nil
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
+		return "", fmt.Errorf("path escapes root")
+	}
+	joined := filepath.Join(root, cleaned)
+	if !isWithinRoot(root, joined) {
+		return "", fmt.Errorf("path escapes root")
+	}
+	if _, err := os.Lstat(joined); err == nil {
+		real, err := filepath.EvalSymlinks(joined)
+		if err != nil || !isWithinRoot(root, real) {
+			return "", fmt.Errorf("symlink escapes root")
+		}
+		return real, nil
+	}
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(joined))
+	if err != nil || !isWithinRoot(root, parentReal) {
+		return "", fmt.Errorf("parent escapes root")
+	}
+	return filepath.Join(parentReal, filepath.Base(joined)), nil
+}
+
+func registerFileRoutes(mux *http.ServeMux, filesRoot string) {
+	mux.HandleFunc("/api/files", func(w http.ResponseWriter, r *http.Request) {
+		if !checkSameOriginAPI(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		rel := r.URL.Query().Get("path")
+
+		switch r.Method {
+		case http.MethodGet:
+			target, err := resolveSafePath(filesRoot, rel)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			dirEntries, err := os.ReadDir(target)
+			if err != nil {
+				http.Error(w, "cannot list directory", http.StatusNotFound)
+				return
+			}
+			entries := make([]fileEntry, 0, len(dirEntries))
+			for _, de := range dirEntries {
+				info, err := de.Info()
+				if err != nil {
+					continue
+				}
+				childRel := de.Name()
+				if rel != "" && rel != "." {
+					childRel = filepath.ToSlash(filepath.Join(strings.Trim(rel, "/"), de.Name()))
+				}
+				if _, err := resolveSafePath(filesRoot, childRel); err != nil {
+					continue // skip symlinks escaping root
+				}
+				entries = append(entries, fileEntry{
+					Name:    de.Name(),
+					Path:    childRel,
+					Size:    info.Size(),
+					IsDir:   de.IsDir(),
+					ModTime: info.ModTime().Unix(),
+				})
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				if entries[i].IsDir != entries[j].IsDir {
+					return entries[i].IsDir
+				}
+				return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+			})
+			relOut := strings.Trim(filepath.ToSlash(filepath.Clean("/"+rel)), "/")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"root":    filesRoot,
+				"path":    relOut,
+				"entries": entries,
+			})
+
+		case http.MethodDelete:
+			if strings.TrimSpace(rel) == "" {
+				http.Error(w, "missing path", http.StatusBadRequest)
+				return
+			}
+			target, err := resolveSafePath(filesRoot, rel)
+			if err != nil || target == filesRoot {
+				http.Error(w, "invalid path", http.StatusBadRequest)
+				return
+			}
+			if err := os.Remove(target); err != nil {
+				http.Error(w, "delete failed: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true, "path": rel})
+
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/files/upload", func(w http.ResponseWriter, r *http.Request) {
+		if !checkSameOriginAPI(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+		if err := r.ParseMultipartForm(16 << 20); err != nil {
+			http.Error(w, "upload failed: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
+
+		subPath := r.URL.Query().Get("path")
+		targetDir, err := resolveSafePath(filesRoot, subPath)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if fi, err := os.Stat(targetDir); err != nil || !fi.IsDir() {
+			http.Error(w, "target directory not found", http.StatusBadRequest)
+			return
+		}
+
+		headers := append(r.MultipartForm.File["files"], r.MultipartForm.File["file"]...)
+		if len(headers) == 0 {
+			http.Error(w, "no files uploaded", http.StatusBadRequest)
+			return
+		}
+
+		uploaded := make([]string, 0, len(headers))
+		for _, fh := range headers {
+			name := filepath.Base(strings.ReplaceAll(fh.Filename, "\\", "/"))
+			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+				http.Error(w, "invalid filename", http.StatusBadRequest)
+				return
+			}
+			relTarget := name
+			if subPath != "" {
+				relTarget = filepath.Join(subPath, name)
+			}
+			destPath, err := resolveSafePath(filesRoot, relTarget)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			src, err := fh.Open()
+			if err != nil {
+				http.Error(w, "cannot read upload", http.StatusInternalServerError)
+				return
+			}
+			dst, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+			if err != nil {
+				_ = src.Close()
+				http.Error(w, "cannot write file", http.StatusInternalServerError)
+				return
+			}
+			_, copyErr := io.Copy(dst, src)
+			_ = src.Close()
+			closeErr := dst.Close()
+			if copyErr != nil || closeErr != nil {
+				http.Error(w, "file write failed", http.StatusInternalServerError)
+				return
+			}
+			uploaded = append(uploaded, name)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"uploaded": uploaded,
+			"path":     strings.Trim(filepath.ToSlash(filepath.Clean("/"+subPath)), "/"),
+		})
+	})
+
+	mux.HandleFunc("/api/files/download", func(w http.ResponseWriter, r *http.Request) {
+		if !checkSameOriginAPI(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rel := r.URL.Query().Get("path")
+		if strings.TrimSpace(rel) == "" {
+			http.Error(w, "missing path", http.StatusBadRequest)
+			return
+		}
+		target, err := resolveSafePath(filesRoot, rel)
+		if err != nil || target == filesRoot {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+		info, err := os.Stat(target)
+		if err != nil || info.IsDir() {
+			http.Error(w, "file not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
+			"filename": filepath.Base(target),
+		}))
+		http.ServeFile(w, r, target)
+	})
+}
+
 func main() {
 	defaultBind := os.Getenv("X_SVELTE_BIND")
 	if defaultBind == "" {
@@ -348,7 +1090,21 @@ func main() {
 	wsPort := flag.Int("ws-port", 6080, "HTTP/WebSocket port")
 	displayNum := flag.Int("display", 10, "X11 display number (port 6000 + display)")
 	staticDir := flag.String("static", "../../client/dist", "Path to client static files")
+	filesDirFlag := flag.String("files-dir", os.Getenv("X_SVELTE_FILES_DIR"), "Root directory for browser file upload/download (default: ~/files)")
+	allowedOriginsFlag := flag.String("allowed-origins", os.Getenv("X_SVELTE_ALLOWED_ORIGINS"), "Comma-separated extra allowed Origins for WebSocket/API")
 	flag.Parse()
+
+	filesRoot, err := resolveFilesRoot(*filesDirFlag)
+	if err != nil {
+		log.Fatalf("Failed to initialize files directory: %v", err)
+	}
+	log.Printf("[Files] Shared transfer directory: %s", filesRoot)
+
+	for _, o := range strings.Split(*allowedOriginsFlag, ",") {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			allowedOrigins = append(allowedOrigins, trimmed)
+		}
+	}
 
 	// Ensure /opt/wine-devel/bin, /usr/games, and local paths are in process PATH for exec.LookPath
 	pathList := []string{"/opt/wine-devel/bin", "/usr/games", "/app/bin"}
@@ -427,8 +1183,28 @@ func main() {
 	// 3. HTTP and WebSocket routes
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", handleWS)
+	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
+		if !checkSameOriginAPI(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		sid := ensureSessionCookie(w, r)
+		hub.mu.RLock()
+		hasActive := sid != "" && hub.ownerSessionID == sid && (len(hub.x11Clients) > 0 || len(hub.checkpointData) > 0 || len(hub.wal) > 0)
+		x11Count := len(hub.x11Clients)
+		cpSeq := hub.checkpointSeq
+		walLen := len(hub.wal)
+		hub.mu.RUnlock()
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"session_ready":%t,"has_active_session":%t,"x11_clients":%d,"checkpoint_seq":%d,"wal_entries":%d}`+"\n",
+			sid != "", hasActive, x11Count, cpSeq, walLen)
+	})
 	mux.HandleFunc("/api/launch", handleLaunch(*displayNum))
 	mux.HandleFunc("/api/kill-all", func(w http.ResponseWriter, r *http.Request) {
+		if !checkSameOriginAPI(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
 		launchedCmdsMu.Lock()
 		defer launchedCmdsMu.Unlock()
 		count := 0
@@ -446,12 +1222,18 @@ func main() {
 			_ = exec.Command("pkill", "-9", "-f", bin).Run()
 		}
 
-		// Close any open X11 client connections
-		hub.mu.Lock()
-		for id, conn := range hub.x11Clients {
-			delete(hub.x11Clients, id)
-			_ = conn.Close()
+		// Close any open X11 client connections and notify connected browser cleanly
+		hub.mu.RLock()
+		clientIDs := make([]uint32, 0, len(hub.x11Clients))
+		for id := range hub.x11Clients {
+			clientIDs = append(clientIDs, id)
 		}
+		hub.mu.RUnlock()
+		for _, id := range clientIDs {
+			hub.unregisterX11Client(id)
+		}
+		hub.mu.Lock()
+		hub.resetSessionLocked(len(hub.browserConns) > 0)
 		hub.mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
@@ -461,14 +1243,21 @@ func main() {
 		hub.mu.RLock()
 		defer hub.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"display":":%d","browsers":%d,"x11_clients":%d}`+"\n",
-			*displayNum, len(hub.browserConns), len(hub.x11Clients))
+		fmt.Fprintf(w, `{"display":":%d","browsers":%d,"x11_clients":%d,"checkpoint_seq":%d,"wal_bytes":%d}`+"\n",
+			*displayNum, len(hub.browserConns), len(hub.x11Clients), hub.checkpointSeq, hub.walBytes)
 	})
+	registerFileRoutes(mux, filesRoot)
 
-	// Static file handler
+	// Static file handler (ensures persistent HttpOnly session cookie on page load)
 	if stat, err := os.Stat(*staticDir); err == nil && stat.IsDir() {
 		log.Printf("[HTTP] Serving static files from %s", *staticDir)
-		mux.Handle("/", http.FileServer(http.Dir(*staticDir)))
+		fs := http.FileServer(http.Dir(*staticDir))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+				ensureSessionCookie(w, r)
+			}
+			fs.ServeHTTP(w, r)
+		})
 	} else {
 		log.Printf("[HTTP] Static directory %s not found; serving placeholder", *staticDir)
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

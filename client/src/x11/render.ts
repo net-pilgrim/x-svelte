@@ -1,4 +1,4 @@
-import type { X11GC } from './types';
+import type { X11GC, X11Font } from './types';
 
 export function pixelToHex(pixel: number): string {
   const r = (pixel >> 16) & 0xff;
@@ -8,8 +8,16 @@ export function pixelToHex(pixel: number): string {
 }
 
 export function applyGC(ctx: CanvasRenderingContext2D, gc: X11GC) {
-  ctx.strokeStyle = pixelToHex(gc.foreground);
-  ctx.fillStyle = pixelToHex(gc.foreground);
+  if ((ctx as any).__x11Depth === 1) {
+    // 1-bit bitmap/mask: bit 0 clears alpha (transparent), bit 1 paints opaque
+    ctx.globalCompositeOperation = (gc.foreground & 1) === 0 ? 'destination-out' : 'source-over';
+    ctx.strokeStyle = '#ffffff';
+    ctx.fillStyle = '#ffffff';
+  } else {
+    ctx.strokeStyle = pixelToHex(gc.foreground);
+    ctx.fillStyle = pixelToHex(gc.foreground);
+    ctx.globalCompositeOperation = gc.function === 6 ? 'difference' : 'source-over';
+  }
   ctx.lineWidth = gc.lineWidth > 0 ? gc.lineWidth : 1;
 
   // Cap style: 0 NotLast, 1 Butt, 2 Round, 3 Projecting
@@ -21,14 +29,6 @@ export function applyGC(ctx: CanvasRenderingContext2D, gc: X11GC) {
   if (gc.joinStyle === 1) ctx.lineJoin = 'round';
   else if (gc.joinStyle === 2) ctx.lineJoin = 'bevel';
   else ctx.lineJoin = 'miter';
-
-  // Function / composite operation
-  if (gc.function === 6) {
-    // GXxor
-    ctx.globalCompositeOperation = 'difference';
-  } else {
-    ctx.globalCompositeOperation = 'source-over';
-  }
 }
 
 export interface XArc {
@@ -198,7 +198,6 @@ export function renderPolyPoint(
   if (points.length === 0) return;
   ctx.save();
   applyGC(ctx, gc);
-  ctx.fillStyle = pixelToHex(gc.foreground);
 
   let curX = 0;
   let curY = 0;
@@ -225,7 +224,7 @@ export function renderFillPoly(
 ) {
   if (points.length < 3) return;
   ctx.save();
-  ctx.fillStyle = pixelToHex(gc.foreground);
+  applyGC(ctx, gc);
 
   // GC fill rule: 0 = EvenOdd, 1 = Winding
   const fillRule: CanvasFillRule = gc.fillRule === 1 ? 'nonzero' : 'evenodd';
@@ -258,17 +257,20 @@ export function renderImageText8(
   gc: X11GC,
   x: number,
   y: number,
-  text: string
+  text: string,
+  font?: X11Font
 ) {
   ctx.save();
-  ctx.font = X11_FONT;
+  ctx.font = font?.cssFont || X11_FONT;
   ctx.textBaseline = 'alphabetic';
 
   const metrics = ctx.measureText(text);
-  const fontAscent = 11;
-  const fontDescent = 2;
-  const charWidth = 8;
-  const boxWidth = Math.max(text.length * charWidth, Math.ceil(metrics.width));
+  const fontAscent = font?.ascent ?? 11;
+  const fontDescent = font?.descent ?? 2;
+  const charWidth = font?.charWidth ?? 8;
+  const boxWidth = font && !font.monospace
+    ? Math.ceil(metrics.width)
+    : Math.max(text.length * charWidth, Math.ceil(metrics.width));
   const boxHeight = fontAscent + fontDescent;
 
   // Paint background rectangle
@@ -286,19 +288,23 @@ export function renderPolyText8(
   gc: X11GC,
   x: number,
   y: number,
-  items: Array<{ delta: number; text: string }>
+  items: Array<{ delta: number; text: string }>,
+  font?: X11Font
 ) {
   ctx.save();
-  ctx.font = X11_FONT;
+  ctx.font = font?.cssFont || X11_FONT;
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = pixelToHex(gc.foreground);
 
+  const charWidth = font?.charWidth ?? 8;
   let curX = x;
   for (const item of items) {
     curX += item.delta;
     ctx.fillText(item.text, curX, y);
     const measured = ctx.measureText(item.text).width;
-    curX += Math.max(item.text.length * 8, Math.ceil(measured));
+    curX += font && !font.monospace
+      ? Math.ceil(measured)
+      : Math.max(item.text.length * charWidth, Math.ceil(measured));
   }
   ctx.restore();
 }

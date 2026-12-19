@@ -10,7 +10,6 @@ import {
 } from '../protocol';
 import { BinaryWriter } from '../buffer';
 import { pixelToHex } from '../render';
-import { svgClearArea } from '../svg';
 import type { X11Window } from '../types';
 import { TITLEBAR_HEIGHT } from '../constants';
 import { createHandler } from './types';
@@ -97,7 +96,6 @@ export const handleCreateWindow = createHandler(
           overrideRedirect,
           shaped: false,
           zIndex: overrideRedirect ? 9999 : ++server.nextZIndex,
-          svgNodes: [],
         };
 
         if (isTopLevel) {
@@ -486,7 +484,6 @@ export const handleConfigureWindow = createHandler(
                 win.ctx.fillRect(0, 0, newW, newH);
               }
             }
-            win.svgNodes = [];
             win.width = newW;
             win.height = newH;
             server.windows = new Map(server.windows);
@@ -532,7 +529,6 @@ export const handleConfigureWindow = createHandler(
                 topWin.ctx.fillRect(offset.x, offset.y, Math.max(win.width, newW), Math.max(win.height, newH));
               }
             }
-            svgClearArea(topWin, offset.x, offset.y, Math.max(win.width, newW), Math.max(win.height, newH), win.backgroundPixel ?? 0xffffff);
             win.width = newW;
             win.height = newH;
             server.windows = new Map(server.windows);

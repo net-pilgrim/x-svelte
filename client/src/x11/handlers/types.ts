@@ -1,6 +1,6 @@
 import type { OPCODES } from '../protocol';
 import type { BinaryReader } from '../buffer';
-import type { X11ClientConnection, X11Window, X11GC, X11Pixmap, X11Colormap, X11Property, XID, PointerGrab, KeyboardGrab } from '../types';
+import type { X11ClientConnection, X11Window, X11GC, X11Pixmap, X11Colormap, X11Property, X11Font, XID, PointerGrab, KeyboardGrab } from '../types';
 import type { AtomTable } from '../atoms';
 
 export type X11Opcode = typeof OPCODES[keyof typeof OPCODES];
@@ -26,14 +26,15 @@ export interface IX11ServerContext {
   inputFocusWindowId: number | null;
   lastHoverWindowId: XID | null;
   nextZIndex: number;
-  rendererMode: 'canvas' | 'svg';
   windows: Map<XID, X11Window>;
   pixmaps: Map<XID, X11Pixmap>;
   graphicsContexts: Map<XID, X11GC>;
   colormaps: Map<XID, X11Colormap>;
+  fonts: Map<XID, X11Font>;
   atoms: AtomTable;
   clients: Map<number, X11ClientConnection>;
   selections: Map<number, { owner: number; time: number }>;
+  xiRawMotionClients: Set<number>;
   pointerGrab: PointerGrab | null;
   keyboardGrab: KeyboardGrab | null;
   readonly clipboardWindowId: number;
@@ -42,6 +43,7 @@ export interface IX11ServerContext {
 
   screenWidth: number;
   screenHeight: number;
+  dpr: number;
   configTimestamp: number;
   randrEventMasks: Map<number, number>;
   updateScreenDimensions(width: number, height: number): void;
@@ -49,7 +51,10 @@ export interface IX11ServerContext {
   notifyGeomChange?(): void;
 
   setHostClipboardText(text: string): void;
+  setHostClipboardImage?(pngBytes: Uint8Array): void;
   onAppCopiedText(text: string): void;
+  onAppCopiedImage?(pngBytes: Uint8Array): void;
+  handleClipboardPropertyChange?(clientId: number, propertyAtom: number, typeAtom: number, data: Uint8Array): void;
   handleHostClipboardConversion(
     client: X11ClientConnection,
     isLE: boolean,
@@ -64,6 +69,7 @@ export interface IX11ServerContext {
   sendToClient(clientId: number, data: Uint8Array): void;
   sendEventToMask(win: X11Window, mask: number, eventBuilder: (seq: number) => Uint8Array): void;
   notifyPropertyChange(win: X11Window, atom: number, state: number): void;
+  applyShapeMask(win: X11Window | null | undefined): void;
   destroyWindowInternal(wid: number): void;
   focusWindow(windowId: XID): void;
   addLog(msg: string, type: 'info' | 'warn' | 'error' | 'x11'): void;
@@ -212,7 +218,10 @@ export type DiscriminatedOpcodeHandler =
   | IOpcodeHandler<typeof OPCODES.QueryExtension>
   | IOpcodeHandler<typeof OPCODES.RandR>
   | IOpcodeHandler<typeof OPCODES.XInput>
+  | IOpcodeHandler<typeof OPCODES.BigRequests>
+  | IOpcodeHandler<typeof OPCODES.Sync>
   | IOpcodeHandler<typeof OPCODES.XKB>
+  | IOpcodeHandler<typeof OPCODES.XFixes>
   | IOpcodeHandler<typeof OPCODES.GLX>
   // System & Server Control
   | IOpcodeHandler<typeof OPCODES.ChangeHosts>

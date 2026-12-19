@@ -1,6 +1,6 @@
 # X-Svelte: In-Browser X11 Display Server via WebSocket
 
-An in-browser, network-transparent **X11 Release 6/7 Display Server** written in **TypeScript** and **Svelte 5**, powered by a high-performance multiplexing bridge daemon implemented in **Go** and **Zig**.
+An in-browser, network-transparent **X11 Release 6/7 Display Server** written in **TypeScript** and **Svelte 5**, powered by a high-performance multiplexing bridge daemon implemented in **Go**.
 
 X-Svelte turns any modern web browser into a full-featured X11 server capable of running standard Linux graphical applications (`xeyes`, `xcalc`, `xterm`, `oneko`) as well as native Windows applications through **Wine 10.0** (`wine notepad`, `winecfg`).
 
@@ -9,9 +9,7 @@ X-Svelte turns any modern web browser into a full-featured X11 server capable of
 ## 🚀 Key Highlights
 
 - **Zero Video Streaming / Re-encoding**: Unlike VNC or RDP, there is no video compression, no H.264/WebRTC artifacts, and no high bandwidth consumption. Remote applications send native X11 drawing commands (`PolyPoint`, `PolyLine`, `PolySegment`, `PolyRectangle`, `PolyArc`, `FillPoly`, `PolyFillArc`, `ImageText8`, `PutImage`), and the browser renders them locally at native display resolution.
-- **Dual Rendering Pipelines**:
-  - **Canvas 2D Pipeline**: Pixel-exact rasterization for standard X11 drawing requests and pixmap compositing.
-  - **SVG Scenegraph Pipeline**: Hardware-accelerated, declarative SVG rendering preserving crisp vector sharpness at any scale or zoom level.
+- **Canvas 2D Rendering Pipeline**: Pixel-exact rasterization for standard X11 drawing requests and pixmap compositing.
 - **Rootless Window Management & Modern Aesthetics**:
   - Every remote top-level X11 window maps 1:1 to a reactive Svelte 5 component with native window decorations, active focus management, smooth dragging, 8-way edge/corner resizing, maximize/restore, minimization, and clean closure.
   - **Translucent Frosted Glass UI**: Windows, titlebars, docks, taskbars, and drawers feature modern `backdrop-filter: blur(...)` translucency.
@@ -45,7 +43,7 @@ flowchart TD
         App1 -->|X11 Wire Packets| Socket
         App2 -->|Multi-threaded Sockets| Socket
         
-        Bridge["x11-bridge (Go / Zig)<br/>Concurrent Socket Multiplexer"]
+        Bridge["x11-bridge (Go)<br/>Concurrent Socket Multiplexer"]
         Socket -->|Raw TCP Stream| Bridge
     end
 
@@ -73,9 +71,8 @@ flowchart TD
 
         Dispatcher <--> State
 
-        subgraph Rendering["Dual Rendering Subsystems"]
+        subgraph Rendering["Rendering Subsystem"]
             CanvasRenderer["HTML5 Canvas 2D<br/>Rasterization & Pixmap Compositor"]
-            SVGRenderer["Declarative SVG Scenegraph<br/>Hardware-Accelerated Vectors"]
         end
 
         State --> Rendering
@@ -103,7 +100,7 @@ sequenceDiagram
     actor User as User Browser
     participant Comp as Svelte 5 Compositor
     participant Srv as X11 Server Core
-    participant Bridge as x11-bridge (Go/Zig)
+    participant Bridge as x11-bridge (Go)
     participant Client as X11 Client / Wine
 
     Note over Client,Bridge: Connection Setup Negotiation
@@ -192,13 +189,13 @@ Inside the web desktop, launch any demo application from the launcher dock (`xey
 ### 1. Prerequisites
 
 - **Node.js**: v20+ and `npm`
-- **Go**: 1.22+ (or **Zig** 0.13+)
+- **Go**: 1.23+
 - **X11 Tools** (optional, for local testing): `x11-apps`, `xterm`, `wine`
 
 ### 2. Build the Project
 
 ```bash
-# Compile Svelte 5 frontend, Go bridge, and Zig bridge
+# Compile Svelte 5 frontend and Go bridge
 make build
 ```
 
@@ -210,9 +207,6 @@ cd client && npm install && npm run build && cd ..
 
 # Build Go bridge daemon
 cd server/go && go build -o x11-bridge main.go && cd ../..
-
-# Or build Zig bridge daemon
-cd server/zig && zig build -Doptimize=ReleaseFast && cd ../..
 ```
 
 ### 3. Run the Server Bridge
@@ -220,11 +214,7 @@ cd server/zig && zig build -Doptimize=ReleaseFast && cd ../..
 Start the daemon (serving the static frontend on `:6080` and listening for X11 clients on `:10`):
 
 ```bash
-# Using the Go bridge
 ./server/go/x11-bridge -ws-port 6080 -display 10 -static client/dist
-
-# Or using the Zig bridge
-./server/zig/zig-out/bin/x11-bridge-zig --ws-port 6080 --display 10 --static client/dist
 ```
 
 ### 4. Run X11 & Wine Applications
@@ -369,7 +359,6 @@ x-svelte/
 │   │   │   ├── atoms.ts        # Atom registry (predefined atoms + dynamic interning)
 │   │   │   ├── keysyms.ts      # Keyboard mapping and DOM key translation
 │   │   │   ├── render.ts       # Canvas 2D rasterizer (Arcs, Polygons, Text, Images)
-│   │   │   ├── svg.ts          # Declarative SVG scenegraph generator
 │   │   │   └── server.svelte.ts# Core X11 server engine & Svelte 5 state machine
 │   │   ├── components/
 │   │   │   ├── Window.svelte   # Window component (decorations, drag, resize, canvas)
@@ -379,18 +368,13 @@ x-svelte/
 │   ├── package.json
 │   └── vite.config.ts
 ├── server/
-│   ├── go/                     # Go Bridge Multiplexer
-│   │   ├── main.go             # TCP :6010 <-> WebSocket :6080 bridge + static HTTP server
-│   │   └── go.mod
-│   └── zig/                    # Native Zig Bridge Multiplexer (High-performance)
-│       ├── src/main.zig        # Zero-dependency WebSocket RFC 6455 & socket server
-│       └── build.zig
+│   └── go/                     # Go Bridge Multiplexer
+│       ├── main.go             # TCP :6010 <-> WebSocket :6080 bridge + static HTTP server
+│       └── go.mod
 ├── test/
 │   ├── protocol.test.ts        # Wire packet unit tests
-│   ├── e2e.test.mjs            # End-to-end test with Go bridge
-│   └── zig.test.mjs            # End-to-end test with Zig bridge
+│   └── e2e.test.mjs            # End-to-end test with Go bridge
 ├── Dockerfile                  # Unified production multi-stage container (WS server, X11, Wine, Web UI)
-├── Dockerfile.zig              # Alternative Zig-based container definition
 ├── docker-compose.yml          # Docker Compose service definition
 ├── entrypoint.sh               # Container entrypoint with socket & Wine prefix initialization
 ├── Makefile                    # Build, run, and test automation
