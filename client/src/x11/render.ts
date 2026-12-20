@@ -309,6 +309,10 @@ export function renderPolyText8(
   ctx.restore();
 }
 
+let _cachedPutImgData: ImageData | null = null;
+let _cachedPutCanvas: HTMLCanvasElement | null = null;
+let _cachedPutCtx: CanvasRenderingContext2D | null = null;
+
 export function renderPutImage(
   ctx: CanvasRenderingContext2D,
   gc: X11GC,
@@ -318,12 +322,26 @@ export function renderPutImage(
   width: number,
   height: number,
   depth: number,
-  data: Uint8Array
+  data: Uint8Array,
+  clipActive = false
 ) {
   if (width <= 0 || height <= 0) return;
   if (!ctx.createImageData || !ctx.putImageData) return;
 
-  const imgData = ctx.createImageData(width, height);
+  let imgData: ImageData;
+  if (
+    typeof ImageData !== 'undefined' &&
+    _cachedPutImgData &&
+    _cachedPutImgData.width === width &&
+    _cachedPutImgData.height === height
+  ) {
+    imgData = _cachedPutImgData;
+  } else {
+    imgData = ctx.createImageData(width, height);
+    if (typeof ImageData !== 'undefined' && imgData instanceof ImageData && width * height >= 4096) {
+      _cachedPutImgData = imgData;
+    }
+  }
   const dst = imgData.data;
 
   // Foreground and Background colors from GC
@@ -371,26 +389,41 @@ export function renderPutImage(
     }
   } else if (format === 2) {
     // ZPixmap
-    if (depth === 24 || depth === 32 || depth === 0) {
-      let srcIdx = 0;
-      let dstIdx = 0;
-      const totalPixels = width * height;
-      for (let i = 0; i < totalPixels && srcIdx + 3 <= data.length; i++) {
-        let b = data[srcIdx];
-        let g = data[srcIdx + 1];
-        let r = data[srcIdx + 2];
-        let a = depth === 32 ? data[srcIdx + 3] : 255;
-        if (depth === 32 && a > 0 && a < 255) {
-          r = Math.min(255, Math.round((r * 255) / a));
-          g = Math.min(255, Math.round((g * 255) / a));
-          b = Math.min(255, Math.round((b * 255) / a));
+    if (depth === 24 || depth === 0) {
+      const totalPixels = Math.min(width * height, data.length >>> 2);
+      if ((data.byteOffset & 3) === 0 && (dst.byteOffset & 3) === 0) {
+        // Fast 32-bit BGRA -> RGBA swizzle (little-endian: 0xXXRRGGBB -> 0xFFBBGGRR)
+        const src32 = new Uint32Array(data.buffer, data.byteOffset, totalPixels);
+        const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, totalPixels);
+        for (let i = 0; i < totalPixels; i++) {
+          const px = src32[i];
+          dst32[i] = 0xff000000 | ((px & 0x00ff0000) >>> 16) | (px & 0x0000ff00) | ((px & 0x000000ff) << 16);
         }
-        dst[dstIdx] = r;
-        dst[dstIdx + 1] = g;
-        dst[dstIdx + 2] = b;
-        dst[dstIdx + 3] = a === 0 && depth === 24 ? 255 : a;
-        srcIdx += 4;
-        dstIdx += 4;
+      } else {
+        for (let i = 0, p = 0; i < totalPixels; i++, p += 4) {
+          dst[p] = data[p + 2];
+          dst[p + 1] = data[p + 1];
+          dst[p + 2] = data[p];
+          dst[p + 3] = 255;
+        }
+      }
+    } else if (depth === 32) {
+      const totalPixels = Math.min(width * height, data.length >>> 2);
+      for (let i = 0, p = 0; i < totalPixels; i++, p += 4) {
+        let b = data[p];
+        let g = data[p + 1];
+        let r = data[p + 2];
+        const a = data[p + 3];
+        if (a > 0 && a < 255) {
+          const inv = 255 / a;
+          r = Math.min(255, (r * inv + 0.5) | 0);
+          g = Math.min(255, (g * inv + 0.5) | 0);
+          b = Math.min(255, (b * inv + 0.5) | 0);
+        }
+        dst[p] = r;
+        dst[p + 1] = g;
+        dst[p + 2] = b;
+        dst[p + 3] = a;
       }
     } else if (depth === 8) {
       const stride = (width + 3) & ~3;
@@ -421,6 +454,20 @@ export function renderPutImage(
           dst[dstIdx + 3] = bit ? 255 : 0;
         }
       }
+    }
+  }
+
+  if (clipActive && typeof document !== 'undefined' && document.createElement && ctx.drawImage) {
+    if (!_cachedPutCanvas) {
+      _cachedPutCanvas = document.createElement('canvas');
+      _cachedPutCtx = _cachedPutCanvas.getContext('2d');
+    }
+    if (_cachedPutCanvas && _cachedPutCtx) {
+      if (_cachedPutCanvas.width < width) _cachedPutCanvas.width = width;
+      if (_cachedPutCanvas.height < height) _cachedPutCanvas.height = height;
+      _cachedPutCtx.putImageData(imgData, 0, 0);
+      ctx.drawImage(_cachedPutCanvas, 0, 0, width, height, dstX, dstY, width, height);
+      return;
     }
   }
 

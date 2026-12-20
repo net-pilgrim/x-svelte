@@ -765,3 +765,85 @@ func TestAdaptivePutImageEncoding(t *testing.T) {
 		t.Fatalf("expected GLX SwapBuffers to be detected (swaps=%d)", swaps)
 	}
 }
+
+func TestPutImageDirtyBoundingBoxCrop(t *testing.T) {
+	proc := newX11StreamProcessor(9)
+	hs := []byte{'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	var emitted [][]byte
+	emit := func(frame []byte, _ bool) {
+		cp := make([]byte, len(frame))
+		copy(cp, frame)
+		emitted = append(emitted, cp)
+	}
+	proc.feed(hs, true, emit)
+
+	w, h := 256, 256
+	base := bytes.Repeat([]byte{0xf0, 0xf0, 0xf0, 0xff}, w*h)
+
+	// 1. First frame: full lossless PutImage passes through
+	emitted = nil
+	proc.feed(buildTestPutImage(0x5000, 0x6000, uint16(w), uint16(h), 0, 0, 24, base), true, emit)
+	if len(emitted) != 1 || emitted[0][0] != MsgData || len(emitted[0]) < w*h*4 {
+		t.Fatalf("expected initial full PutImage, got %d frames len=%d", len(emitted), len(emitted[0]))
+	}
+
+	// 2. Identical frame: cropped down to 1x1 PutImage
+	emitted = nil
+	proc.feed(buildTestPutImage(0x5000, 0x6000, uint16(w), uint16(h), 0, 0, 24, base), true, emit)
+	if len(emitted) != 1 || emitted[0][0] != MsgData || len(emitted[0]) > 40 {
+		t.Fatalf("expected identical frame to collapse to 1x1 PutImage, got len=%d", len(emitted[0]))
+	}
+
+	// 3. Single changed 10x10 patch at (50, 60): cropped to tight 10x10 PutImage
+	mut := make([]byte, len(base))
+	copy(mut, base)
+	for y := 60; y < 70; y++ {
+		for x := 50; x < 60; x++ {
+			off := (y*w + x) * 4
+			mut[off] = 0x10
+			mut[off+1] = 0x20
+			mut[off+2] = 0x30
+		}
+	}
+	emitted = nil
+	proc.feed(buildTestPutImage(0x5000, 0x6000, uint16(w), uint16(h), 0, 0, 24, mut), true, emit)
+	if len(emitted) != 1 || emitted[0][0] != MsgData {
+		t.Fatalf("expected cropped MsgData frame")
+	}
+	req := emitted[0][5:]
+	gotW := binary.LittleEndian.Uint16(req[12:14])
+	gotH := binary.LittleEndian.Uint16(req[14:16])
+	gotX := int16(binary.LittleEndian.Uint16(req[16:18]))
+	gotY := int16(binary.LittleEndian.Uint16(req[18:20]))
+	if gotW != 10 || gotH != 10 || gotX != 50 || gotY != 60 {
+		t.Fatalf("expected dirty box (50,60 10x10), got (%d,%d %dx%d)", gotX, gotY, gotW, gotH)
+	}
+
+	// 4. Large sub-rect PutImage (128x128 at (100,100)) with only 6x8 pixels changed at (110,120)
+	subW, subH := 128, 128
+	subPx := bytes.Repeat([]byte{0xf0, 0xf0, 0xf0, 0xff}, subW*subH)
+	for y := 20; y < 28; y++ {
+		for x := 10; x < 16; x++ {
+			off := (y*subW + x) * 4
+			subPx[off] = 0xaa
+			subPx[off+1] = 0xbb
+			subPx[off+2] = 0xcc
+		}
+	}
+	emitted = nil
+	proc.feed(buildTestPutImage(0x5000, 0x6000, uint16(subW), uint16(subH), 100, 100, 24, subPx), true, emit)
+	if len(emitted) != 1 || emitted[0][0] != MsgData {
+		t.Fatalf("expected cropped sub-rect MsgData frame")
+	}
+	subReq := emitted[0][5:]
+	if binary.LittleEndian.Uint16(subReq[12:14]) != 6 ||
+		binary.LittleEndian.Uint16(subReq[14:16]) != 8 ||
+		int16(binary.LittleEndian.Uint16(subReq[16:18])) != 110 ||
+		int16(binary.LittleEndian.Uint16(subReq[18:20])) != 120 {
+		t.Fatalf("expected sub-rect dirty box (110,120 6x8), got (%d,%d %dx%d)",
+			int16(binary.LittleEndian.Uint16(subReq[16:18])),
+			int16(binary.LittleEndian.Uint16(subReq[18:20])),
+			binary.LittleEndian.Uint16(subReq[12:14]),
+			binary.LittleEndian.Uint16(subReq[14:16]))
+	}
+}

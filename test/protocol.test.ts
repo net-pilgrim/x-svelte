@@ -30,11 +30,13 @@ import {
   GLX_OPCODES,
   RENDER_OPCODES,
 } from '../client/src/x11/protocol.ts';
-import { handleRender, exportRenderState, importRenderState } from '../client/src/x11/handlers/render.ts';
+import { exportRenderState, importRenderState } from '../client/src/x11/handlers/render.ts';
 import { AtomTable } from '../client/src/x11/atoms.ts';
 import { BinaryReader, BinaryWriter } from '../client/src/x11/buffer.ts';
 import { domEventToKeycode, resolveDomKeyEvent, resolveUnicodeChar, setKeyboardLayout, getKeyboardLayout, KEYCODE_MAP, KEYSYMS, MODIFIER_KEYCODES } from '../client/src/x11/keysyms.ts';
-import { createDefaultOpcodeRegistry, parseX11FontSpec } from '../client/src/x11/handlers/index.ts';
+import { createDefaultOpcodeRegistry, defaultTypedHandlers, parseX11FontSpec } from '../client/src/x11/handlers/index.ts';
+import { decodeX11Frame, decodeX11Request, decodeBridgeFrame, BRIDGE_MSG } from '../client/src/x11/requests.ts';
+const handleRender = createDefaultOpcodeRegistry().get(OPCODES.Render)!;
 import { TITLEBAR_HEIGHT } from '../client/src/x11/constants.ts';
 
 console.log('--- Running Protocol & Engine Unit Tests ---');
@@ -2322,6 +2324,190 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
   assert.strictEqual(xkbEv[17], 1, 'nKeySyms matches');
 
   console.log('✔ Keyboard layouts, IME Unicode resolution & XkbMapNotify verified');
+}
+
+// Test Typed X11 Request Decoders (including BIG-REQUESTS), Bridge Frame Decoder & Polymorphic Dispatch
+{
+  // BIG-REQUESTS PutImage (lengthWords=0 -> 8-byte header)
+  const bigPut = new BinaryWriter(8 + 20 + 16, true);
+  bigPut.writeCard8(OPCODES.PutImage);
+  bigPut.writeCard8(2); // ZPixmap
+  bigPut.writeCard16(0); // BIG-REQUESTS marker
+  bigPut.writeCard32((8 + 20 + 16) / 4);
+  bigPut.writeCard32(0xe00003); // did
+  bigPut.writeCard32(0x1a00000); // gcid
+  bigPut.writeCard16(2); // w
+  bigPut.writeCard16(2); // h
+  bigPut.writeInt16(10); // dstX
+  bigPut.writeInt16(20); // dstY
+  bigPut.writeCard8(0); // leftPad
+  bigPut.writeCard8(24); // depth
+  bigPut.writeCard16(0);
+  for (let i = 0; i < 16; i++) bigPut.writeCard8(i);
+
+  const decodedBig = decodeX11Frame(bigPut.toUint8Array(), true);
+  assert.strictEqual(decodedBig.request?.kind, 'PutImage');
+  if (decodedBig.request?.kind === 'PutImage') {
+    assert.strictEqual(decodedBig.request.did, 0xe00003);
+    assert.strictEqual(decodedBig.request.gcid, 0x1a00000);
+    assert.strictEqual(decodedBig.request.width, 2);
+    assert.strictEqual(decodedBig.request.height, 2);
+    assert.strictEqual(decodedBig.request.dstX, 10);
+    assert.strictEqual(decodedBig.request.dstY, 20);
+    assert.strictEqual(decodedBig.request.depth, 24);
+    assert.strictEqual(decodedBig.request.data.length, 16);
+  }
+
+  // SetClipRectangles decode + direct polymorphic dispatch (zero byte packing for execution test)
+  const clipReq = new BinaryWriter(20, true);
+  clipReq.writeCard32(0x42);
+  clipReq.writeInt16(3);
+  clipReq.writeInt16(5);
+  clipReq.writeInt16(10);
+  clipReq.writeInt16(20);
+  clipReq.writeCard16(100);
+  clipReq.writeCard16(50);
+  const parsedClip = decodeX11Request(OPCODES.SetClipRectangles, 3, new BinaryReader(clipReq.toUint8Array(), 0, true));
+  assert.deepStrictEqual(parsedClip, {
+    kind: 'SetClipRectangles',
+    ordering: 3,
+    gcid: 0x42,
+    clipXOrigin: 3,
+    clipYOrigin: 5,
+    rects: [{ x: 10, y: 20, width: 100, height: 50 }],
+  });
+
+  const gcs = new Map([[0x42, { id: 0x42, clipXOrigin: 0, clipYOrigin: 0, clipMask: 9 } as any]]);
+  const mockServer = { graphicsContexts: gcs } as any;
+  const meta = { client: { id: 1, sequenceNumber: 1 } as any, seq: 1, isLE: true };
+  defaultTypedHandlers.SetClipRectangles(mockServer, parsedClip as any, meta);
+  assert.strictEqual(gcs.get(0x42).clipXOrigin, 3);
+  assert.strictEqual(gcs.get(0x42).clipYOrigin, 5);
+  assert.strictEqual(gcs.get(0x42).clipMask, 0);
+  assert.deepStrictEqual(gcs.get(0x42).clipRects, [{ x: 10, y: 20, w: 100, h: 50 }]);
+
+  // BridgeFrame discriminated union decoding
+  const blitPkt = new Uint8Array(25);
+  const bdv = new DataView(blitPkt.buffer);
+  blitPkt[0] = BRIDGE_MSG.ImageBlit;
+  bdv.setUint32(1, 7, false);
+  bdv.setUint32(5, 0x20002d, false);
+  bdv.setUint32(9, 0x20003e, false);
+  bdv.setInt16(13, 4, false);
+  bdv.setInt16(15, 8, false);
+  bdv.setUint16(17, 120, false);
+  bdv.setUint16(19, 80, false);
+  blitPkt[21] = 1;
+  blitPkt.set([0xff, 0xd8, 0xff], 22);
+  const bridgeFrame = decodeBridgeFrame(blitPkt);
+  assert.strictEqual(bridgeFrame?.kind, 'ImageBlit');
+  if (bridgeFrame?.kind === 'ImageBlit') {
+    assert.strictEqual(bridgeFrame.clientId, 7);
+    assert.strictEqual(bridgeFrame.drawableId, 0x20002d);
+    assert.strictEqual(bridgeFrame.gcId, 0x20003e);
+    assert.strictEqual(bridgeFrame.width, 120);
+    assert.strictEqual(bridgeFrame.height, 80);
+    assert.strictEqual(bridgeFrame.encoded.length, 3);
+  }
+
+  // Direct polymorphic dispatch across migrated domains (Property, Colormap, Font, Input, System)
+  const sentReplies: Uint8Array[] = [];
+  const atoms = new AtomTable();
+  const fonts = new Map();
+  const domainServer = {
+    atoms,
+    fonts,
+    rootWindowId: 1,
+    defaultColormapId: 2,
+    rootPointerX: 0,
+    rootPointerY: 0,
+    windows: new Map(),
+    sendToClient: (_id: number, data: Uint8Array) => sentReplies.push(data),
+  } as any;
+  defaultTypedHandlers.InternAtom(domainServer, { kind: 'InternAtom', onlyIfExists: false, name: 'MY_CUSTOM_ATOM' }, meta);
+  assert.strictEqual(sentReplies.length, 1);
+  assert.strictEqual(new DataView(sentReplies[0].buffer).getUint32(8, true), atoms.getId('MY_CUSTOM_ATOM'));
+
+  defaultTypedHandlers.AllocNamedColor(domainServer, { kind: 'AllocNamedColor', cmap: 2, name: 'red' }, meta);
+  assert.strictEqual(new DataView(sentReplies[1].buffer).getUint32(8, true), 0xff0000);
+
+  defaultTypedHandlers.OpenFont(domainServer, { kind: 'OpenFont', fid: 99, name: '9x15bold' }, meta);
+  assert.strictEqual(fonts.get(99)?.bold, true);
+  assert.strictEqual(fonts.get(99)?.sizePx, 15);
+
+  defaultTypedHandlers.WarpPointer(domainServer, { kind: 'WarpPointer', srcWin: 0, dstWin: 0, srcX: 0, srcY: 0, srcW: 0, srcH: 0, dstX: 320, dstY: 240 }, meta);
+  assert.strictEqual(domainServer.rootPointerX, 320);
+  assert.strictEqual(domainServer.rootPointerY, 240);
+
+  console.log('✔ Typed X11 request decoders, polymorphic handler map & bridge frame decoder verified');
+}
+
+// Test WM_TRANSIENT_FOR tracking, MapWindow screen clamping, and dialog close refocus
+{
+  const atoms = new AtomTable();
+  const transientAtom = atoms.getId('WM_TRANSIENT_FOR')!;
+  const mainWin: any = {
+    id: 0x100, clientId: 1, parentId: 1, children: [], x: 200, y: 10, width: 1200, height: 740,
+    borderWidth: 0, windowClass: 1, mapped: false, eventMask: 0, allEventMasks: 0,
+    clientEventMasks: new Map(), properties: new Map(), title: '', isTopLevel: true,
+    overrideRedirect: false, canvas: { width: 1200, height: 740 },
+  };
+  const modalWin: any = {
+    id: 0x200, clientId: 1, parentId: 1, children: [], x: 250, y: 150, width: 475, height: 146,
+    borderWidth: 0, windowClass: 1, mapped: true, eventMask: 0, allEventMasks: 0,
+    clientEventMasks: new Map(), properties: new Map(), title: '', isTopLevel: true,
+    overrideRedirect: false, canvas: { width: 475, height: 146 },
+  };
+  const focused: number[] = [];
+  const srv: any = {
+    rootWindowId: 1,
+    screenWidth: 1000,
+    screenHeight: 700,
+    activeWindowId: 0x200,
+    inputFocusWindowId: 0x200,
+    lastHoverWindowId: null,
+    nextZIndex: 10,
+    atoms,
+    windows: new Map([[0x100, mainWin], [0x200, modalWin]]),
+    sendToClient: () => {},
+    sendEventToMask: () => {},
+    notifyPropertyChange: () => {},
+    addLog: () => {},
+    focusWindow: (wid: number) => {
+      focused.push(wid);
+      srv.activeWindowId = wid;
+    },
+  };
+  const meta = { client: { id: 1, sequenceNumber: 1 } as any, seq: 1, isLE: true };
+
+  // MapWindow must clamp oversized/off-screen top-level window into workspace bounds
+  defaultTypedHandlers.MapWindow(srv, { kind: 'MapWindow', wid: 0x100 }, meta);
+  assert.strictEqual(mainWin.width, 1000, 'Oversized window width must clamp to screenWidth');
+  assert.strictEqual(mainWin.height, 700 - 34, 'Oversized window height must clamp to screenHeight - TITLEBAR_HEIGHT');
+  assert.strictEqual(mainWin.x, 0, 'Clamped full-width window x must be 0');
+  assert.strictEqual(mainWin.y, 34, 'Top-level y must be >= TITLEBAR_HEIGHT');
+
+  // ChangeProperty(WM_TRANSIENT_FOR) sets transientFor
+  const tfData = new Uint8Array(4);
+  new DataView(tfData.buffer).setUint32(0, 0x100, true);
+  defaultTypedHandlers.ChangeProperty(
+    srv,
+    { kind: 'ChangeProperty', mode: 0, wid: 0x200, propertyAtom: transientAtom, typeAtom: 33, format: 32, data: tfData },
+    meta
+  );
+  assert.strictEqual(modalWin.transientFor, 0x100, 'WM_TRANSIENT_FOR must set transientFor');
+
+  // UnmapWindow on active modal dialog refocuses its mapped parent
+  srv.activeWindowId = 0x200;
+  focused.length = 0;
+  defaultTypedHandlers.UnmapWindow(srv, { kind: 'UnmapWindow', wid: 0x200 }, meta);
+  assert.deepStrictEqual(focused, [0x100], 'Unmapping active transient dialog must refocus its parent');
+
+  // DeleteProperty(WM_TRANSIENT_FOR) clears transientFor
+  defaultTypedHandlers.DeleteProperty(srv, { kind: 'DeleteProperty', wid: 0x200, propertyAtom: transientAtom }, meta);
+  assert.strictEqual(modalWin.transientFor, undefined, 'DeleteProperty(WM_TRANSIENT_FOR) must clear transientFor');
+
+  console.log('✔ WM_TRANSIENT_FOR tracking, MapWindow clamping & transient close refocus verified');
 }
 
 console.log('ALL UNIT TESTS PASSED! 🚀');

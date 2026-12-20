@@ -44,7 +44,7 @@ const (
 	zstdMinBytes      = 128
 	sessionCookieName = "x_svelte_sid"
 	maxWalBytes             = 32 * 1024 * 1024
-	maxInFlightUnackedBytes = 2 * 1024 * 1024
+	maxInFlightUnackedBytes = 8 * 1024 * 1024
 	glxSwapPaceInterval     = 16 * time.Millisecond
 	maxWsMessageBytes       = 64 * 1024 * 1024
 	maxUploadBytes    = 100 * 1024 * 1024
@@ -865,6 +865,7 @@ func handleLaunch(displayNum int, ippPort int) http.HandlerFunc {
 			"winefile":      {"wine", "winefile.exe"},
 			"glxgears":      {"glxgears"},
 			"glxinfo":       {"xterm", "-title", "GLX Info", "-hold", "-e", "glxinfo"},
+			"onlyoffice":    {"onlyoffice-desktopeditors", "--no-sandbox", "--disable-gpu", "--disable-gpu-compositing", "--disable-dev-shm-usage"},
 		}
 
 		args, ok := allowed[app]
@@ -897,6 +898,16 @@ func handleLaunch(displayNum int, ippPort int) http.HandlerFunc {
 		if app == "glxgears" {
 			// Offload legacy GL 1.x apps to browser WebGL2 via Indirect GLX
 			cmdEnv = append(cmdEnv, "LIBGL_ALWAYS_INDIRECT=1")
+		}
+		if app == "onlyoffice" {
+			// Force Qt/CEF software X11 rendering without MIT-SHM or DRI3 inside container
+			cmdEnv = append(cmdEnv,
+				"QT_X11_NO_MITSHM=1",
+				"QT_QPA_PLATFORM=xcb",
+				"LIBGL_ALWAYS_SOFTWARE=1",
+				"XDG_RUNTIME_DIR=/tmp/runtime-appuser",
+			)
+			_ = os.MkdirAll("/tmp/runtime-appuser", 0700)
 		}
 		if os.Getenv("WINEPREFIX") == "" {
 			if homeDir != "" {
@@ -1347,7 +1358,7 @@ func main() {
 
 		// Terminate wineserver and X11 child processes
 		_ = exec.Command("wineserver", "-k").Run()
-		for _, bin := range []string{"winemine", "notepad", "winefile", "xterm", "xeyes", "xcalc", "xclock", "xlogo", "oneko", "wish"} {
+		for _, bin := range []string{"winemine", "notepad", "winefile", "xterm", "xeyes", "xcalc", "xclock", "xlogo", "oneko", "wish", "DesktopEditors", "editors_helper"} {
 			_ = exec.Command("pkill", "-9", "-f", bin).Run()
 		}
 

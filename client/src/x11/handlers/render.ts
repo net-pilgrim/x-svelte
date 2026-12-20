@@ -1,6 +1,7 @@
-import { OPCODES, RENDER_OPCODES } from '../protocol';
+import { RENDER_OPCODES } from '../protocol';
 import { BinaryWriter } from '../buffer';
-import { createHandler } from './types';
+import type { ExtensionSubRequest } from '../requests';
+import type { TypedHandlerMap } from './types';
 
 function pictOpToComposite(op: number): GlobalCompositeOperation | null {
   switch (op) {
@@ -101,11 +102,8 @@ function applyClip(ctx: CanvasRenderingContext2D, dstPic: RenderPicture, offset:
 }
 
 
-export const handleRender = createHandler(
-  OPCODES.Render,
-  'Render',
-  (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    const minorOpcode = dataByte;
+export const renderHandlerMap: TypedHandlerMap<ExtensionSubRequest<'Render'>> = {
+  Render(server, { minorOpcode, reader, payload }, { client, seq, isLE }) {
     const state = getRenderState(server);
 
     switch (minorOpcode) {
@@ -1034,10 +1032,8 @@ export const handleRender = createHandler(
         return;
       }
     }
-  }
-);
-
-export const renderHandlers = [handleRender];
+  },
+};
 
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = '';

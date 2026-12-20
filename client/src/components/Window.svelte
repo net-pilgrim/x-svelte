@@ -41,6 +41,10 @@
   });
 
   let isActive = $derived(serverState.activeWindowId === win.id);
+  let winTitle = $derived.by(() => {
+    void serverState.windows;
+    return win.title;
+  });
 
   $effect(() => {
     const _ = serverState.geomSeq;
@@ -114,13 +118,15 @@
       win.maximized = false;
     } else {
       win.prevBounds = { x: posX, y: posY, width: winWidth, height: winHeight };
-      posX = 10;
-      posY = 44;
-      const targetW = window.innerWidth - 20;
-      const targetH = window.innerHeight - 100;
+      const wsW = Math.round(serverState.workspaceRect?.width ?? Math.max(200, window.innerWidth - 58));
+      const wsH = Math.round(serverState.workspaceRect?.height ?? Math.max(150, window.innerHeight - 26));
+      posX = 0;
+      posY = TITLEBAR_HEIGHT;
+      const targetW = Math.max(200, wsW);
+      const targetH = Math.max(120, wsH - TITLEBAR_HEIGHT);
       winWidth = targetW;
       winHeight = targetH;
-      serverState.resizeWindow(win.id, targetW, targetH, 10, 44);
+      serverState.resizeWindow(win.id, targetW, targetH, posX, posY);
       win.maximized = true;
     }
   }
@@ -245,7 +251,7 @@
   }}
   oncontextmenu={(e) => e.preventDefault()}
   role="application"
-  aria-label="X11 Window {win.title}"
+  aria-label="X11 Window {winTitle}"
   tabindex="-1"
 >
   {#if !win.overrideRedirect}
@@ -259,7 +265,7 @@
     >
       <div class="title-left">
         <span class="x11-icon">⬢</span>
-        <span class="window-title" title={win.title}>{win.title}</span>
+        <span class="window-title" title={winTitle}>{winTitle}</span>
       </div>
       <div class="window-controls">
         <button class="btn-ctrl btn-min" onclick={toggleMinimize} title="Minimize" aria-label="Minimize">─</button>

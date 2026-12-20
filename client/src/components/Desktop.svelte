@@ -268,6 +268,21 @@
     Array.from(serverState.windows.values()).filter(isTaskbarWindow)
   );
 
+  function syncWorkspaceMetrics() {
+    if (workspaceEl) {
+      const rect = workspaceEl.getBoundingClientRect();
+      serverState.workspaceRect = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      };
+      serverState.updateScreenDimensions(Math.round(rect.width), Math.round(rect.height));
+    } else if (typeof window !== 'undefined') {
+      serverState.updateScreenDimensions(window.innerWidth, window.innerHeight);
+    }
+  }
+
   onMount(() => {
     serverState.initKeyboardLayout();
     (async () => {
@@ -276,13 +291,7 @@
       } catch {}
     })();
 
-    if (workspaceEl) {
-      const rect = workspaceEl.getBoundingClientRect();
-      serverState.workspaceRect = { left: rect.left, top: rect.top };
-    }
-    if (typeof window !== 'undefined') {
-      serverState.updateScreenDimensions(window.innerWidth, window.innerHeight);
-    }
+    syncWorkspaceMetrics();
     (async () => {
       try {
         await fetch('/api/session', { credentials: 'same-origin' });
@@ -385,18 +394,12 @@
 <svelte:window
   oncontextmenu={handleWorkspaceContextMenu}
   onresize={() => {
-    if (workspaceEl) {
-      const rect = workspaceEl.getBoundingClientRect();
-      serverState.workspaceRect = { left: rect.left, top: rect.top };
-    }
-    if (typeof window !== 'undefined') {
-      serverState.updateScreenDimensions(window.innerWidth, window.innerHeight);
-    }
+    syncWorkspaceMetrics();
   }}
   onpointermove={(e) => {
     if (workspaceEl) {
       const rect = workspaceEl.getBoundingClientRect();
-      serverState.workspaceRect = { left: rect.left, top: rect.top };
+      serverState.workspaceRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
     }
     serverState.updateRootPointer(e.clientX, e.clientY, e.buttons);
     if (serverState.pointerGrab && !(e.target as HTMLElement)?.closest?.('.x11-viewport')) {
@@ -409,7 +412,7 @@
     }
     if (workspaceEl) {
       const rect = workspaceEl.getBoundingClientRect();
-      serverState.workspaceRect = { left: rect.left, top: rect.top };
+      serverState.workspaceRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
     }
     serverState.updateRootPointer(e.clientX, e.clientY, e.buttons);
     if (serverState.pointerGrab && !(e.target as HTMLElement)?.closest?.('.x11-viewport')) {
@@ -419,7 +422,7 @@
   onpointerup={(e) => {
     if (workspaceEl) {
       const rect = workspaceEl.getBoundingClientRect();
-      serverState.workspaceRect = { left: rect.left, top: rect.top };
+      serverState.workspaceRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
     }
     serverState.updateRootPointer(e.clientX, e.clientY, e.buttons);
     if (serverState.pointerGrab && !(e.target as HTMLElement)?.closest?.('.x11-viewport')) {

@@ -1,31 +1,11 @@
-import { OPCODES, RANDR_OPCODES, XINPUT_OPCODES, XINPUT_DEVICE_USE, XI2_EVENTS, XKB_OPCODES, RENDER_OPCODES, EVENT_MASKS, serializeFocusEvent } from '../protocol';
+import { OPCODES, RANDR_OPCODES, XINPUT_OPCODES, XINPUT_DEVICE_USE, XI2_EVENTS, XKB_OPCODES, EVENT_MASKS, serializeFocusEvent } from '../protocol';
 import { BinaryWriter } from '../buffer';
-import { createHandler } from './types';
+import type { ExtensionRequest } from '../requests';
+import type { TypedHandlerMap } from './types';
 import { KEYCODE_MAP, MODIFIER_KEYCODES } from '../keysyms';
 
-export const handleQueryBestSize = createHandler(
-  OPCODES.QueryBestSize,
-  'QueryBestSize',
-  (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    const _class = dataByte;
-    const _did = reader.readCard32();
-    const width = reader.readCard16();
-    const height = reader.readCard16();
-
-    const w = new BinaryWriter(32, isLE);
-    w.writeCard8(1);
-    w.writeCard8(0);
-    w.writeCard16(seq);
-    w.writeCard32(0);
-    w.writeCard16(width);
-    w.writeCard16(height);
-    for (let i = 0; i < 20; i++) w.writeCard8(0);
-    server.sendToClient(client.id, w.toUint8Array());
-  }
-);
-
 const EXTENSIONS: Array<{ name: string; major: number; firstEvent: number; firstError: number }> = [
-  { name: 'SHAPE', major: 129, firstEvent: 64, firstError: 0 },
+  { name: 'SHAPE', major: OPCODES.Shape, firstEvent: 64, firstError: 0 },
   { name: 'RANDR', major: OPCODES.RandR, firstEvent: 65, firstError: 0 },
   { name: 'XInputExtension', major: OPCODES.XInput, firstEvent: 66, firstError: 0 },
   { name: 'XKEYBOARD', major: OPCODES.XKB, firstEvent: 85, firstError: 0 },
@@ -37,10 +17,22 @@ const EXTENSIONS: Array<{ name: string; major: number; firstEvent: number; first
   { name: 'Generic Event Extension', major: OPCODES.GenericEventExtension, firstEvent: 0, firstError: 0 },
 ];
 
-export const handleListExtensions = createHandler(
-  OPCODES.ListExtensions,
-  'ListExtensions',
-  (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
+type CoreExtensionRequest = Exclude<ExtensionRequest, { kind: 'GLX' | 'Render' }>;
+
+export const extensionHandlerMap: TypedHandlerMap<CoreExtensionRequest> = {
+  QueryBestSize(server, req, { client, seq, isLE }) {
+    const w = new BinaryWriter(32, isLE);
+    w.writeCard8(1);
+    w.writeCard8(0);
+    w.writeCard16(seq);
+    w.writeCard32(0);
+    w.writeCard16(req.width);
+    w.writeCard16(req.height);
+    for (let i = 0; i < 20; i++) w.writeCard8(0);
+    server.sendToClient(client.id, w.toUint8Array());
+  },
+
+  ListExtensions(server, _req, { client, seq, isLE }) {
     let rawBytes = 0;
     for (const ext of EXTENSIONS) rawBytes += 1 + ext.name.length;
     const pad = (4 - (rawBytes % 4)) % 4;
@@ -58,49 +50,36 @@ export const handleListExtensions = createHandler(
     }
     for (let i = 0; i < pad; i++) w.writeCard8(0);
     server.sendToClient(client.id, w.toUint8Array());
-  }
-);
+  },
 
-export const handleQueryExtension = createHandler(
-  OPCODES.QueryExtension,
-  'QueryExtension',
-  (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    const nameLen = reader.readCard16();
-    reader.skip(2);
-    const name = reader.readString(nameLen);
-
-    const ext = EXTENSIONS.find((e) => e.name === name);
+  QueryExtension(server, req, { client, seq, isLE }) {
+    const ext = EXTENSIONS.find((e) => e.name === req.name);
     const w = new BinaryWriter(32, isLE);
-    w.writeCard8(1); // Reply
+    w.writeCard8(1);
     w.writeCard8(0);
     w.writeCard16(seq);
-    w.writeCard32(0); // Extra length = 0
+    w.writeCard32(0);
     if (ext) {
-      w.writeCard8(1); // present = 1
+      w.writeCard8(1);
       w.writeCard8(ext.major);
       w.writeCard8(ext.firstEvent);
       w.writeCard8(ext.firstError);
       for (let i = 0; i < 20; i++) w.writeCard8(0);
       server.sendToClient(client.id, w.toUint8Array());
-      server.addLog(`QueryExtension "${name}" -> present (major=${ext.major})`, 'x11');
+      server.addLog(`QueryExtension "${req.name}" -> present (major=${ext.major})`, 'x11');
       return;
     }
 
-    w.writeCard8(0); // present = 0
+    w.writeCard8(0);
     w.writeCard8(0);
     w.writeCard8(0);
     w.writeCard8(0);
     for (let i = 0; i < 20; i++) w.writeCard8(0);
     server.sendToClient(client.id, w.toUint8Array());
-    server.addLog(`QueryExtension "${name}" -> not present`, 'x11');
-  }
-);
+    server.addLog(`QueryExtension "${req.name}" -> not present`, 'x11');
+  },
 
-export const handleRandR = createHandler(
-  OPCODES.RandR,
-  'RandR',
-  (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    const minorOpcode = dataByte;
+  RandR(server, { minorOpcode, reader }, { client, seq, isLE }) {
     const now = Date.now() & 0xffffffff;
     const cfgTime = (server.configTimestamp || now) & 0xffffffff;
     const width = server.screenWidth || 1920;
@@ -487,14 +466,9 @@ export const handleRandR = createHandler(
         return;
       }
     }
-  }
-);
+  },
 
-export const handleShape = createHandler(
-  129,
-  'Shape',
-  (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    const minorOpcode = dataByte;
+  Shape(server, { minorOpcode, reader }, { client, seq, isLE }) {
     if (minorOpcode === 0) {
       // ShapeQueryVersion
       const w = new BinaryWriter(32, isLE);
@@ -608,14 +582,9 @@ export const handleShape = createHandler(
     }
 
     // Other void shape operations: Combine (3), Offset (4), SelectInput (6)
-  }
-);
+  },
 
-export const handleXInput = createHandler(
-  OPCODES.XInput,
-  'XInput',
-  (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    const minorOpcode = dataByte;
+  XInput(server, { minorOpcode, reader }, { client, seq, isLE }) {
 
     switch (minorOpcode) {
       case XINPUT_OPCODES.GetExtensionVersion: {
@@ -1116,14 +1085,9 @@ export const handleXInput = createHandler(
         return;
       }
     }
-  }
-);
+  },
 
-export const handleXKB = createHandler(
-  OPCODES.XKB,
-  'XKB',
-  (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    const minorOpcode = dataByte;
+  XKB(server, { minorOpcode, reader }, { client, seq, isLE }) {
 
     switch (minorOpcode) {
       case XKB_OPCODES.UseExtension: {
@@ -1394,30 +1358,10 @@ export const handleXKB = createHandler(
         return;
       }
     }
-  }
-);
+  },
 
-interface XFixesRect { x: number; y: number; w: number; h: number }
-interface ExtRuntimeState {
-  regions: Map<number, XFixesRect[]>;
-  counters: Map<number, bigint>;
-  fences: Map<number, boolean>;
-}
-const extStates = new WeakMap<object, ExtRuntimeState>();
-function getExtState(server: object): ExtRuntimeState {
-  let s = extStates.get(server);
-  if (!s) {
-    s = { regions: new Map(), counters: new Map(), fences: new Map() };
-    extStates.set(server, s);
-  }
-  return s;
-}
-
-export const handleBigRequests = createHandler(
-  OPCODES.BigRequests,
-  'BigRequests',
-  (server, { client, dataByte, seq, isLE }) => {
-    if (dataByte === 0) {
+  BigRequests(server, { minorOpcode }, { client, seq, isLE }) {
+    if (minorOpcode === 0) {
       // BigReqEnable -> max request length in 4-byte words (16 MB)
       const w = new BinaryWriter(32, isLE);
       w.writeCard8(1);
@@ -1428,15 +1372,11 @@ export const handleBigRequests = createHandler(
       for (let i = 0; i < 20; i++) w.writeCard8(0);
       server.sendToClient(client.id, w.toUint8Array());
     }
-  }
-);
+  },
 
-export const handleXFixes = createHandler(
-  OPCODES.XFixes,
-  'XFixes',
-  (server, { client, dataByte, reader, seq, isLE }) => {
+  XFixes(server, { minorOpcode, reader }, { client, seq, isLE }) {
     const ext = getExtState(server);
-    switch (dataByte) {
+    switch (minorOpcode) {
       case 0: {
         // QueryVersion -> 5.0
         const w = new BinaryWriter(32, isLE);
@@ -1564,15 +1504,11 @@ export const handleXFixes = createHandler(
         // Void XFIXES ops (SelectSelectionInput, SetWindowShapeRegion, SetPictureClipRegion, HideCursor, ShowCursor, etc.)
         return;
     }
-  }
-);
+  },
 
-export const handleSync = createHandler(
-  OPCODES.Sync,
-  'Sync',
-  (server, { client, dataByte, reader, seq, isLE }) => {
+  Sync(server, { minorOpcode, reader }, { client, seq, isLE }) {
     const ext = getExtState(server);
-    switch (dataByte) {
+    switch (minorOpcode) {
       case 0: {
         // Initialize -> 3.1
         const w = new BinaryWriter(32, isLE);
@@ -1680,14 +1616,10 @@ export const handleSync = createHandler(
         // Void SYNC ops (Await, CreateAlarm, ChangeAlarm, DestroyAlarm, SetPriority, AwaitFence)
         return;
     }
-  }
-);
+  },
 
-export const handleGenericEventExtension = createHandler(
-  OPCODES.GenericEventExtension,
-  'GenericEventExtension',
-  (server, { client, dataByte, reader, seq, isLE }) => {
-    if (dataByte === 0) {
+  GenericEventExtension(server, { minorOpcode, reader }, { client, seq, isLE }) {
+    if (minorOpcode === 0) {
       // GEQueryVersion
       const reqMajor = reader.remaining() >= 2 ? reader.readCard16() : 1;
       const reqMinor = reader.remaining() >= 2 ? reader.readCard16() : 0;
@@ -1701,19 +1633,21 @@ export const handleGenericEventExtension = createHandler(
       for (let i = 0; i < 20; i++) w.writeCard8(0);
       server.sendToClient(client.id, w.toUint8Array());
     }
-  }
-);
+  },
+};
 
-export const extensionHandlers = [
-  handleQueryBestSize,
-  handleListExtensions,
-  handleQueryExtension,
-  handleGenericEventExtension,
-  handleRandR,
-  handleShape,
-  handleXInput,
-  handleXKB,
-  handleBigRequests,
-  handleXFixes,
-  handleSync,
-];
+interface XFixesRect { x: number; y: number; w: number; h: number }
+interface ExtRuntimeState {
+  regions: Map<number, XFixesRect[]>;
+  counters: Map<number, bigint>;
+  fences: Map<number, boolean>;
+}
+const extStates = new WeakMap<object, ExtRuntimeState>();
+function getExtState(server: object): ExtRuntimeState {
+  let s = extStates.get(server);
+  if (!s) {
+    s = { regions: new Map(), counters: new Map(), fences: new Map() };
+    extStates.set(server, s);
+  }
+  return s;
+}

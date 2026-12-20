@@ -11,6 +11,11 @@ import {
 import type { XID, X11Window, X11GC, X11Pixmap, X11Colormap, X11Property, X11Font, X11ClientConnection, PointerGrab, KeyboardGrab } from './types';
 import { BinaryReader, BinaryWriter } from './buffer';
 import {
+  BRIDGE_MSG,
+  decodeBridgeFrame,
+  type BridgeCoreFrame,
+} from './requests';
+import {
   OPCODES,
   OpcodeCategory,
   getOpcodeCategory,
@@ -78,6 +83,8 @@ export class X11Server implements IX11ServerContext {
   public connected = $state<boolean>(false);
   public sessionSuperseded = $state<boolean>(false);
   public logEntries = $state<Array<{ id: number; time: string; msg: string; type: string }>>([]);
+  private _logRing: Array<{ id: number; time: string; msg: string; type: string }> = [];
+  private _logFlushTimer: ReturnType<typeof setTimeout> | null = null;
   public pointerGrab = $state<PointerGrab | null>(null);
   public keyboardGrab = $state<KeyboardGrab | null>(null);
 
@@ -181,7 +188,7 @@ export class X11Server implements IX11ServerContext {
   public pressedKeycodes = new Set<number>();
   public lockedModifiers = 0;
   private activeDomCodeToKeycode = new Map<string, number>();
-  public workspaceRect: { left: number; top: number } | null = null;
+  public workspaceRect: { left: number; top: number; width: number; height: number } | null = null;
   public inputFocusWindowId: XID | null = null;
   public lastHoverWindowId: XID | null = null;
   private ws: WebSocket | null = null;
@@ -353,12 +360,24 @@ export class X11Server implements IX11ServerContext {
   }
 
   public addLog(msg: string, type: 'info' | 'warn' | 'error' | 'x11' = 'info') {
-    console.log(`[${type.toUpperCase()}] ${msg}`);
+    if (type !== 'x11') {
+      console.log(`[${type.toUpperCase()}] ${msg}`);
+    }
     const time = new Date().toLocaleTimeString();
-    this.logEntries = [
-      ...this.logEntries.slice(-100),
-      { id: ++this.logIdCounter, time, msg, type }
-    ];
+    this._logRing.push({ id: ++this.logIdCounter, time, msg, type });
+    if (this._logRing.length > 100) {
+      this._logRing.splice(0, this._logRing.length - 100);
+    }
+    if (typeof window === 'undefined') {
+      this.logEntries = this._logRing.slice();
+      return;
+    }
+    if (!this._logFlushTimer) {
+      this._logFlushTimer = setTimeout(() => {
+        this._logFlushTimer = null;
+        this.logEntries = this._logRing.slice();
+      }, 250);
+    }
   }
 
   private initRootWindow() {
@@ -583,7 +602,7 @@ export class X11Server implements IX11ServerContext {
     if (typeof window !== 'undefined' && !this._checkpointTimer) {
       this._checkpointTimer = setInterval(() => {
         this.sendCheckpoint();
-      }, 3000);
+      }, 30000);
     }
 
     if (typeof window !== 'undefined' && !this._lifecycleBound) {
@@ -636,7 +655,7 @@ export class X11Server implements IX11ServerContext {
       this._rxTotal += data.length;
 
       // shortcut: browser-to-server frames stay uncompressed (fzstd is decode-only); upgrade to a WASM zstd encoder if outbound checkpoints become bandwidth-bound
-      if (data[0] === 9) {
+      if (data[0] === BRIDGE_MSG.Zstd) {
         try {
           data = zstdDecompress(data.subarray(1));
         } catch (err) {
@@ -666,140 +685,123 @@ export class X11Server implements IX11ServerContext {
     }
   }
 
-  private async handleImageBlit(data: Uint8Array) {
-    // [11][clientId u32][drawable u32][gc u32][dstX i16][dstY i16][w u16][h u16][codec u8][bytes...]
-    if (data.length <= 22) return;
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    const clientId = view.getUint32(1, false);
-    const drawableId = view.getUint32(5, false);
-    const dstX = view.getInt16(13, false);
-    const dstY = view.getInt16(15, false);
-    const width = view.getUint16(17, false);
-    const height = view.getUint16(19, false);
-    const codec = data[21];
-    const encoded = data.subarray(22);
-
-    const client = this.clients.get(clientId);
+  private async handleImageBlit(frame: Extract<BridgeCoreFrame, { kind: 'ImageBlit' }>) {
+    const client = this.clients.get(frame.clientId);
     if (client) {
       client.sequenceNumber = (client.sequenceNumber + 1) & 0xffff;
     }
 
-    const ctx = this.getDrawableCtx(drawableId);
-    if (!ctx || width <= 0 || height <= 0) return;
+    const ctx = this.getDrawableCtx(frame.drawableId);
+    if (!ctx || frame.width <= 0 || frame.height <= 0) return;
 
-    const mime = codec === 1 ? 'image/jpeg' : codec === 2 ? 'image/webp' : 'image/png';
+    const mime = frame.codec === 1 ? 'image/jpeg' : frame.codec === 2 ? 'image/webp' : 'image/png';
     try {
-      const blob = new Blob([new Uint8Array(encoded)], { type: mime });
+      const blob = new Blob([new Uint8Array(frame.encoded)], { type: mime });
       const bitmap = await createImageBitmap(blob);
-      const offset = this.getDrawableOffset(drawableId);
-      ctx.drawImage(bitmap, offset.x + dstX, offset.y + dstY, width, height);
+      const offset = this.getDrawableOffset(frame.drawableId);
+      const gc = this.graphicsContexts.get(frame.gcId);
+      this.withDrawableClip(ctx, frame.drawableId, gc, () => {
+        ctx.drawImage(bitmap, offset.x + frame.dstX, offset.y + frame.dstY, frame.width, frame.height);
+      });
       bitmap.close();
-      const win = this.windows.get(drawableId);
+      const win = this.windows.get(frame.drawableId);
       if (win) {
         this.applyShapeMask(this.getTopLevelWindow(win));
       }
     } catch (err) {
-      this.addLog(`ImageBlit decode failed for 0x${drawableId.toString(16)}: ${err}`, 'warn');
+      this.addLog(`ImageBlit decode failed for 0x${frame.drawableId.toString(16)}: ${err}`, 'warn');
     }
   }
 
-  private async dispatchCoreFrame(data: Uint8Array) {
-    if (data.length < 5) return;
-    const msgType = data[0];
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    const clientId = view.getUint32(1, false);
-    const payload = data.subarray(5);
-
-    if (msgType === 1) {
-      this.handleClientConnect(clientId);
-    } else if (msgType === 2) {
-      this.handleClientData(clientId, payload);
-    } else if (msgType === 3) {
-      this.handleClientDisconnect(clientId);
-    } else if (msgType === 11) {
-      await this.handleImageBlit(data);
+  private async dispatchCoreFrame(frame: BridgeCoreFrame) {
+    switch (frame.kind) {
+      case 'Connect':
+        this.handleClientConnect(frame.clientId);
+        return;
+      case 'Data':
+        this.handleClientData(frame.clientId, frame.payload);
+        return;
+      case 'Disconnect':
+        this.handleClientDisconnect(frame.clientId);
+        return;
+      case 'ImageBlit':
+        await this.handleImageBlit(frame);
+        return;
     }
   }
 
   private async processWsFrame(data: Uint8Array) {
-    const msgType = data[0];
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const frame = decodeBridgeFrame(data);
+    if (!frame) return;
 
-    if (msgType === 1 || msgType === 2 || msgType === 3 || msgType === 11) {
-      this.walSeq += 1n;
-      await this.dispatchCoreFrame(data);
-      this.scheduleAck();
-      if (this.walSeq - this.lastCheckpointedWalSeq >= 200n && Date.now() - this._lastCheckpointAt >= 2000) {
-        this.sendCheckpoint();
-      }
-      return;
-    }
-
-    if (msgType === 6 && data.length >= 17) {
-      // MsgRestore: [6][uint64 cpSeq][uint64 lastAckedWalSeq][checkpoint bytes]
-      const cpSeq = view.getBigUint64(1, false);
-      const ackSeq = view.getBigUint64(9, false);
-      const cpBytes = data.subarray(17);
-
-      this.isRestoring = true;
-      this.walSeq = cpSeq;
-      this.lastCheckpointedWalSeq = cpSeq;
-      this.lastAckedWalSeq = ackSeq;
-      this.restoreLastAckedWalSeq = ackSeq;
-
-      try {
-        await this.importSnapshotBytes(cpBytes);
-      } catch (err) {
-        this.addLog(`Checkpoint restore failed: ${err}`, 'error');
-      } finally {
-        this.isRestoring = false;
-      }
-      return;
-    }
-
-    if (msgType === 7 && data.length >= 14) {
-      // MsgWalFrame: [7][uint64 walSeq][inner frame]
-      const seq = view.getBigUint64(1, false);
-      const inner = data.subarray(9);
-      this.walSeq = seq;
-      this.suppressOutbound = seq <= this.restoreLastAckedWalSeq;
-      await this.dispatchCoreFrame(inner);
-      return;
-    }
-
-    if (msgType === 10 && data.length >= 2) {
-      // MsgPrintJob: [10][JSON {"id","title","url","bytes"}]
-      try {
-        const job = JSON.parse(new TextDecoder().decode(data.subarray(1))) as {
-          id: string;
-          title: string;
-          url: string;
-          bytes: number;
-        };
-        if (job && job.id && job.url) {
-          this.pendingPrintJobs = [job, ...this.pendingPrintJobs.filter((j) => j.id !== job.id)].slice(0, 5);
-          this.addLog(`Print job ready: ${job.title} (${job.bytes} bytes)`, 'info');
-          void this.triggerBrowserPrint(job);
+    switch (frame.kind) {
+      case 'Connect':
+      case 'Data':
+      case 'Disconnect':
+      case 'ImageBlit':
+        this.walSeq += 1n;
+        await this.dispatchCoreFrame(frame);
+        if (data.length >= 256 * 1024) {
+          this.sendWalAck();
+        } else {
+          this.scheduleAck();
         }
-      } catch (err) {
-        this.addLog(`Invalid print job payload: ${err}`, 'warn');
-      }
-      return;
-    }
+        if (this.walSeq - this.lastCheckpointedWalSeq >= 4000n && Date.now() - this._lastCheckpointAt >= 30000) {
+          this.sendCheckpoint();
+        }
+        return;
 
-    if (msgType === 8 && data.length >= 9) {
-      // MsgRestoreDone: [8][uint64 currentWalSeq]
-      const curSeq = view.getBigUint64(1, false);
-      this.suppressOutbound = false;
-      this.walSeq = curSeq;
-      this.windows = new Map(this.windows);
-      this.notifyGeomChange();
-      this.sendWalAck();
-      this.exposeAllMappedWindows();
-      this.addLog(
-        `Session restored (walSeq=${curSeq}, clients=${this.clients.size}, windows=${this.windows.size})`,
-        'info'
-      );
+      case 'Restore':
+        this.isRestoring = true;
+        this.walSeq = frame.checkpointSeq;
+        this.lastCheckpointedWalSeq = frame.checkpointSeq;
+        this.lastAckedWalSeq = frame.lastAckedWalSeq;
+        this.restoreLastAckedWalSeq = frame.lastAckedWalSeq;
+        try {
+          await this.importSnapshotBytes(frame.snapshot);
+        } catch (err) {
+          this.addLog(`Checkpoint restore failed: ${err}`, 'error');
+        } finally {
+          this.isRestoring = false;
+        }
+        return;
+
+      case 'WalFrame':
+        this.walSeq = frame.walSeq;
+        this.suppressOutbound = frame.walSeq <= this.restoreLastAckedWalSeq;
+        await this.dispatchCoreFrame(frame.inner);
+        return;
+
+      case 'PrintJob':
+        try {
+          const job = JSON.parse(new TextDecoder().decode(frame.rawJson)) as {
+            id: string;
+            title: string;
+            url: string;
+            bytes: number;
+          };
+          if (job && job.id && job.url) {
+            this.pendingPrintJobs = [job, ...this.pendingPrintJobs.filter((j) => j.id !== job.id)].slice(0, 5);
+            this.addLog(`Print job ready: ${job.title} (${job.bytes} bytes)`, 'info');
+            void this.triggerBrowserPrint(job);
+          }
+        } catch (err) {
+          this.addLog(`Invalid print job payload: ${err}`, 'warn');
+        }
+        return;
+
+      case 'RestoreDone':
+        this.suppressOutbound = false;
+        this.walSeq = frame.currentWalSeq;
+        this.windows = new Map(this.windows);
+        this.notifyGeomChange();
+        this.sendWalAck();
+        this.exposeAllMappedWindows();
+        this.addLog(
+          `Session restored (walSeq=${frame.currentWalSeq}, clients=${this.clients.size}, windows=${this.windows.size})`,
+          'info'
+        );
+        return;
     }
   }
 
@@ -972,6 +974,7 @@ export class X11Server implements IX11ServerContext {
       prevBounds: w.prevBounds,
       supportsWmDelete: w.supportsWmDelete,
       supportsWmTakeFocus: w.supportsWmTakeFocus,
+      transientFor: w.transientFor,
       zIndex: w.zIndex,
       canvasUrl:
         w.isTopLevel && w.width > 1 && w.height > 1 && w.canvas && typeof w.canvas.toDataURL === 'function'
@@ -1198,6 +1201,7 @@ export class X11Server implements IX11ServerContext {
         prevBounds: w.prevBounds,
         supportsWmDelete: w.supportsWmDelete,
         supportsWmTakeFocus: w.supportsWmTakeFocus,
+        transientFor: w.transientFor,
         zIndex: w.zIndex,
       });
       if (w.canvasUrl) {
@@ -1389,6 +1393,8 @@ export class X11Server implements IX11ServerContext {
   }
 
   public destroyWindowInternal(wid: number) {
+    // Per X11 protocol spec, DestroyWindow on a root window has no effect.
+    if (wid === this.rootWindowId) return;
     if (this.pointerGrab?.grabWindowId === wid) {
       this.pointerGrab = null;
     }
@@ -1464,8 +1470,10 @@ export class X11Server implements IX11ServerContext {
     this.clients.delete(clientId);
     this.xiRawMotionClients.delete(clientId);
     this.xkbEventClients.delete(clientId);
-    // Trigger reactivity
-    this.windows = new Map(this.windows);
+    // Trigger reactivity only when windows were actually removed
+    if (toRemove.length > 0) {
+      this.windows = new Map(this.windows);
+    }
   }
 
   private handleClientData(clientId: number, chunk: Uint8Array) {
@@ -1475,11 +1483,15 @@ export class X11Server implements IX11ServerContext {
       client = this.clients.get(clientId)!;
     }
 
-    // Append chunk to client buffer
-    const merged = new Uint8Array(client.buffer.length + chunk.length);
-    merged.set(client.buffer, 0);
-    merged.set(chunk, client.buffer.length);
-    client.buffer = merged;
+    // Append chunk to client buffer (zero-copy fast path when empty)
+    if (client.buffer.length === 0) {
+      client.buffer = chunk;
+    } else {
+      const merged = new Uint8Array(client.buffer.length + chunk.length);
+      merged.set(client.buffer, 0);
+      merged.set(chunk, client.buffer.length);
+      client.buffer = merged;
+    }
 
     // 1. Process Connection Setup Handshake if not done yet
     if (!client.handshakeDone) {
@@ -1545,7 +1557,10 @@ export class X11Server implements IX11ServerContext {
         client.buffer = client.buffer.subarray(reqBytes);
         client.sequenceNumber = (client.sequenceNumber + 1) & 0xffff;
         try {
-          this.dispatchRequest(client, opcode, dataByte, requestData);
+          // BIG-REQUESTS prepends a 4-byte extended length after the 4-byte header,
+          // so payload body starts at byte 8. Pass subarray(4) so handlers reading
+          // from offset 4 (BinaryReader & payload.subarray(8..)) work identically.
+          this.dispatchRequest(client, opcode, dataByte, requestData.subarray(4));
         } catch (err) {
           console.error(`Error dispatching opcode ${opcode}:`, err);
           this.addLog(`Error dispatching opcode ${opcode}: ${err}`, 'error');
@@ -1591,46 +1606,52 @@ export class X11Server implements IX11ServerContext {
       isLE,
     };
 
-    const handler = this.opcodeRegistry.get(opcode);
-    if (handler) {
-      handler.execute(this, ctx);
-    } else {
+    if (!this.opcodeRegistry.dispatch(this, ctx)) {
       this.addLog(`Unhandled opcode: ${opcode} from client #${client.id}`, 'warn');
     }
   }
 
   public applyGCValues(gc: X11GC, mask: number, reader: BinaryReader) {
-    let bit = 1;
-    for (let i = 0; i < 23; i++) {
-      if (mask & bit) {
-        const val = reader.readCard32();
-        switch (bit) {
-          case 0x0001: gc.function = val & 0xff; break;
-          case 0x0002: gc.planeMask = val; break;
-          case 0x0004: gc.foreground = val; break;
-          case 0x0008: gc.background = val; break;
-          case 0x0010: gc.lineWidth = val & 0xffff; break;
-          case 0x0020: gc.lineStyle = val & 0xff; break;
-          case 0x0040: gc.capStyle = val & 0xff; break;
-          case 0x0080: gc.joinStyle = val & 0xff; break;
-          case 0x0100: gc.fillStyle = val & 0xff; break;
-          case 0x0200: gc.fillRule = val & 0xff; break;
-          case 0x0400: gc.tile = val; break;
-          case 0x0800: gc.stipple = val; break;
-          case 0x1000: gc.tileStippleXOrigin = val & 0xffff; break;
-          case 0x2000: gc.tileStippleYOrigin = val & 0xffff; break;
-          case 0x4000: gc.font = val; break;
-          case 0x8000: gc.subwindowMode = val & 0xff; break;
-          case 0x10000: gc.graphicsExposures = (val & 0xff) !== 0; break;
-          case 0x20000: gc.clipXOrigin = val & 0xffff; break;
-          case 0x40000: gc.clipYOrigin = val & 0xffff; break;
-          case 0x80000: gc.clipMask = val; break;
-          case 0x100000: gc.dashOffset = val & 0xffff; break;
-          case 0x200000: gc.dashes = val & 0xff; break;
-          case 0x400000: gc.arcMode = val & 0xff; break;
-        }
+    const values: number[] = [];
+    for (let i = 0, bit = 1; i < 23; i++, bit <<= 1) {
+      if (mask & bit) values.push(reader.readCard32());
+    }
+    this.applyGCValueList(gc, mask, values);
+  }
+
+  public applyGCValueList(gc: X11GC, mask: number, values: number[]) {
+    let idx = 0;
+    for (let i = 0, bit = 1; i < 23; i++, bit <<= 1) {
+      if (!(mask & bit) || idx >= values.length) continue;
+      const val = values[idx++];
+      switch (bit) {
+        case 0x0001: gc.function = val & 0xff; break;
+        case 0x0002: gc.planeMask = val; break;
+        case 0x0004: gc.foreground = val; break;
+        case 0x0008: gc.background = val; break;
+        case 0x0010: gc.lineWidth = val & 0xffff; break;
+        case 0x0020: gc.lineStyle = val & 0xff; break;
+        case 0x0040: gc.capStyle = val & 0xff; break;
+        case 0x0080: gc.joinStyle = val & 0xff; break;
+        case 0x0100: gc.fillStyle = val & 0xff; break;
+        case 0x0200: gc.fillRule = val & 0xff; break;
+        case 0x0400: gc.tile = val; break;
+        case 0x0800: gc.stipple = val; break;
+        case 0x1000: gc.tileStippleXOrigin = val & 0xffff; break;
+        case 0x2000: gc.tileStippleYOrigin = val & 0xffff; break;
+        case 0x4000: gc.font = val; break;
+        case 0x8000: gc.subwindowMode = val & 0xff; break;
+        case 0x10000: gc.graphicsExposures = (val & 0xff) !== 0; break;
+        case 0x20000: gc.clipXOrigin = val & 0xffff; break;
+        case 0x40000: gc.clipYOrigin = val & 0xffff; break;
+        case 0x80000:
+          gc.clipMask = val;
+          gc.clipRects = undefined;
+          break;
+        case 0x100000: gc.dashOffset = val & 0xffff; break;
+        case 0x200000: gc.dashes = val & 0xff; break;
+        case 0x400000: gc.arcMode = val & 0xff; break;
       }
-      bit <<= 1;
     }
   }
 
@@ -1658,6 +1679,177 @@ export class X11Server implements IX11ServerContext {
       cur = p;
     }
     return { x: ox, y: oy };
+  }
+
+  private isDrawableViewable(did: XID): boolean {
+    let cur = this.windows.get(did);
+    if (!cur) return true; // Pixmap or non-window drawable
+    while (cur && cur.id !== this.rootWindowId) {
+      if (!cur.mapped) return false;
+      if (cur.isTopLevel || cur.parentId === 0 || cur.parentId === this.rootWindowId) break;
+      cur = this.windows.get(cur.parentId);
+    }
+    return true;
+  }
+
+  private getOccludingSiblings(win: X11Window): Array<{ x: number; y: number; w: number; h: number }> | null {
+    let rects: Array<{ x: number; y: number; w: number; h: number }> | null = null;
+    let cur: X11Window | undefined = win;
+    while (cur && !cur.isTopLevel && cur.parentId !== 0 && cur.parentId !== this.rootWindowId) {
+      const parent = this.windows.get(cur.parentId);
+      if (!parent) break;
+      const idx = parent.children.indexOf(cur.id);
+      if (idx !== -1 && idx + 1 < parent.children.length) {
+        const pOff = this.getDrawableOffset(parent.id);
+        for (let i = idx + 1; i < parent.children.length; i++) {
+          const sib = this.windows.get(parent.children[i]);
+          if (sib && sib.mapped && sib.windowClass !== 2 && sib.width > 0 && sib.height > 0) {
+            if (!rects) rects = [];
+            rects.push({ x: pOff.x + sib.x, y: pOff.y + sib.y, w: sib.width, h: sib.height });
+          }
+        }
+      }
+      cur = parent;
+    }
+    return rects;
+  }
+
+  public needsDrawableClip(
+    did: XID,
+    gc?: X11GC,
+    x?: number,
+    y?: number,
+    w?: number,
+    h?: number
+  ): boolean {
+    if (gc?.clipRects !== undefined) return true;
+    const win = this.windows.get(did);
+    if (!win) return false;
+    if (!this.isDrawableViewable(did)) return true;
+    if (!win.isTopLevel) {
+      if (x === undefined || y === undefined || w === undefined || h === undefined) {
+        return true;
+      }
+      if (x < 0 || y < 0 || x + w > win.width || y + h > win.height) {
+        return true;
+      }
+      if (this.getOccludingSiblings(win)) return true;
+    }
+    if (!gc || gc.subwindowMode === 0) {
+      for (const cid of win.children) {
+        const c = this.windows.get(cid);
+        if (c && c.mapped && c.windowClass !== 2) return true;
+      }
+    }
+    return false;
+  }
+
+  public withDrawableClip(
+    ctx: CanvasRenderingContext2D,
+    did: XID,
+    gc: X11GC | undefined,
+    fn: () => void
+  ): void {
+    // Explicit empty clip-rectangle list clips everything out
+    if (gc?.clipRects !== undefined && gc.clipRects.length === 0) {
+      return;
+    }
+    if (!this.isDrawableViewable(did)) {
+      return;
+    }
+    if (typeof Path2D === 'undefined' || !ctx.save || !ctx.clip || !ctx.restore) {
+      fn();
+      return;
+    }
+
+    const win = this.windows.get(did);
+    const hasGcClip = gc?.clipRects !== undefined && gc.clipRects.length > 0;
+    const clipChildren = Boolean(win && (!gc || gc.subwindowMode === 0));
+    let mappedChildren: X11Window[] | null = null;
+    if (win && clipChildren && win.children.length > 0) {
+      for (const cid of win.children) {
+        const c = this.windows.get(cid);
+        if (c && c.mapped && c.windowClass !== 2 && c.width > 0 && c.height > 0) {
+          if (!mappedChildren) mappedChildren = [];
+          mappedChildren.push(c);
+        }
+      }
+    }
+    const occludingSiblings = win && !win.isTopLevel ? this.getOccludingSiblings(win) : null;
+
+    const needsBoundsClip = Boolean(win && !win.isTopLevel);
+    if (!hasGcClip && !mappedChildren && !occludingSiblings && !needsBoundsClip) {
+      fn();
+      return;
+    }
+
+    const off = win ? this.getDrawableOffset(did) : { x: 0, y: 0 };
+    ctx.save();
+    try {
+      if (win && (needsBoundsClip || mappedChildren || occludingSiblings)) {
+        const bounds = new Path2D();
+        bounds.rect(off.x, off.y, win.width, win.height);
+        ctx.clip(bounds);
+      }
+
+      if (win && mappedChildren) {
+        const wx0 = off.x;
+        const wy0 = off.y;
+        const wx1 = off.x + win.width;
+        const wy1 = off.y + win.height;
+        for (const c of mappedChildren) {
+          const cx0 = Math.max(wx0, wx0 + c.x);
+          const cy0 = Math.max(wy0, wy0 + c.y);
+          const cx1 = Math.min(wx1, wx0 + c.x + c.width);
+          const cy1 = Math.min(wy1, wy0 + c.y + c.height);
+          if (cx1 > cx0 && cy1 > cy0) {
+            // Exact set subtraction: winRect \ childRect (handles overlapping siblings cleanly)
+            const sub = new Path2D();
+            sub.rect(wx0, wy0, win.width, win.height);
+            sub.rect(cx0, cy0, cx1 - cx0, cy1 - cy0);
+            ctx.clip(sub, 'evenodd');
+          }
+        }
+      }
+
+      if (win && occludingSiblings) {
+        const wx0 = off.x;
+        const wy0 = off.y;
+        const wx1 = off.x + win.width;
+        const wy1 = off.y + win.height;
+        for (const s of occludingSiblings) {
+          const sx0 = Math.max(wx0, s.x);
+          const sy0 = Math.max(wy0, s.y);
+          const sx1 = Math.min(wx1, s.x + s.w);
+          const sy1 = Math.min(wy1, s.y + s.h);
+          if (sx1 > sx0 && sy1 > sy0) {
+            const sub = new Path2D();
+            sub.rect(wx0, wy0, win.width, win.height);
+            sub.rect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+            ctx.clip(sub, 'evenodd');
+          }
+        }
+      }
+
+      if (hasGcClip && gc?.clipRects) {
+        const ox = off.x + (gc.clipXOrigin || 0);
+        const oy = off.y + (gc.clipYOrigin || 0);
+        const rp = new Path2D();
+        let anyRect = false;
+        for (const r of gc.clipRects) {
+          if (r.w > 0 && r.h > 0) {
+            rp.rect(ox + r.x, oy + r.y, r.w, r.h);
+            anyRect = true;
+          }
+        }
+        if (!anyRect) return;
+        ctx.clip(rp);
+      }
+
+      fn();
+    } finally {
+      ctx.restore();
+    }
   }
 
   public getDrawableCanvas(did: XID): HTMLCanvasElement | null {
@@ -2513,13 +2705,54 @@ export class X11Server implements IX11ServerContext {
     this.dispatchKeyPacket(windowId, keycode, isPress, state, e.key || '');
   }
 
+  private getMappedTransients(windowId: XID): X11Window[] {
+    const result: X11Window[] = [];
+    const visited = new Set<XID>([windowId]);
+    const visit = (parentId: XID) => {
+      const direct: X11Window[] = [];
+      for (const w of this.windows.values()) {
+        if (w.isTopLevel && w.mapped && !w.overrideRedirect && w.transientFor === parentId && !visited.has(w.id)) {
+          direct.push(w);
+        }
+      }
+      direct.sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
+      for (const child of direct) {
+        visited.add(child.id);
+        result.push(child);
+        visit(child.id);
+      }
+    };
+    visit(windowId);
+    return result;
+  }
+
+  public raiseWindowStack(windowId: XID): X11Window | null {
+    const win = this.windows.get(windowId);
+    if (!win || win.overrideRedirect) return null;
+    const transients = this.getMappedTransients(windowId);
+    win.zIndex = ++this.nextZIndex;
+    for (const child of transients) {
+      child.zIndex = ++this.nextZIndex;
+    }
+    return transients.length > 0 ? transients[transients.length - 1] : win;
+  }
+
   public focusWindow(windowId: XID) {
-    const newWin = this.windows.get(windowId);
-    if (!newWin || newWin.overrideRedirect) return;
+    const requestedWin = this.windows.get(windowId);
+    if (!requestedWin || requestedWin.overrideRedirect) return;
+
+    // Keep mapped transient children (e.g. modal "Save changes?" dialogs) stacked above
+    // their parent and redirect focus to the topmost transient so dialogs cannot be buried.
+    const transients = this.getMappedTransients(windowId);
+    const newWin = transients.length > 0 ? transients[transients.length - 1] : requestedWin;
+    const targetId = newWin.id;
 
     const oldWinId = this.activeWindowId;
-    if (oldWinId === windowId && this.inputFocusWindowId !== null) {
-      if ((newWin.zIndex || 0) < this.nextZIndex) {
+    if (oldWinId === targetId && this.inputFocusWindowId !== null) {
+      if (transients.length > 0) {
+        this.raiseWindowStack(windowId);
+        this.windows = new Map(this.windows);
+      } else if ((newWin.zIndex || 0) < this.nextZIndex) {
         newWin.zIndex = ++this.nextZIndex;
         this.windows = new Map(this.windows);
       }
@@ -2528,9 +2761,9 @@ export class X11Server implements IX11ServerContext {
 
     const oldWin = oldWinId ? this.windows.get(oldWinId) : null;
 
-    this.activeWindowId = windowId;
-    this.inputFocusWindowId = windowId;
-    newWin.zIndex = ++this.nextZIndex;
+    this.activeWindowId = targetId;
+    this.inputFocusWindowId = targetId;
+    this.raiseWindowStack(windowId);
     this.windows = new Map(this.windows);
 
     // Update _NET_ACTIVE_WINDOW on root
@@ -2538,7 +2771,7 @@ export class X11Server implements IX11ServerContext {
     const rootWin = this.windows.get(this.rootWindowId);
     if (netActiveWindowAtom && rootWin) {
       const actBuf = new Uint8Array(4);
-      new DataView(actBuf.buffer).setUint32(0, windowId, true);
+      new DataView(actBuf.buffer).setUint32(0, targetId, true);
       rootWin.properties.set(netActiveWindowAtom, {
         type: 33, // WINDOW
         format: 32,
@@ -2563,7 +2796,7 @@ export class X11Server implements IX11ServerContext {
       return null;
     };
 
-    if (oldWin && oldWin.id !== windowId) {
+    if (oldWin && oldWin.id !== targetId) {
       const oldFocusTarget = findFocusTarget(oldWin);
       if (oldFocusTarget) {
         this.sendFocusEvent(oldFocusTarget, false);
@@ -2602,6 +2835,11 @@ export class X11Server implements IX11ServerContext {
   public sendDeleteWindow(windowId: XID) {
     const win = this.windows.get(windowId);
     if (!win) return;
+
+    // Keep any mapped transient dialog (e.g. "Save changes?") visible above this window.
+    if (this.getMappedTransients(windowId).length > 0) {
+      this.focusWindow(windowId);
+    }
 
     const client = this.clients.get(win.clientId);
     const wmProtocolsAtom = this.atoms.getId('WM_PROTOCOLS');

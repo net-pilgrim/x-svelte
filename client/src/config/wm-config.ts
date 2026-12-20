@@ -65,6 +65,7 @@ export const defaultWMConfig: WMConfig = {
     { id: 'wine_mine', name: 'mine', desc: 'Minesweeper', icon: '💣', titlePattern: 'mine' },
     { id: 'wine_notepad', name: 'note', desc: 'Notepad', icon: '📄', titlePattern: 'notepad' },
     { id: 'tk_demo', name: 'tk', desc: 'Tcl/Tk Studio', icon: '🪶', titlePattern: 'wish|tk' },
+    { id: 'onlyoffice', name: 'office', desc: 'ONLYOFFICE Desktop Editors', icon: '📊', titlePattern: 'onlyoffice|document|spreadsheet|presentation' },
   ],
   allApplications: [
     {
@@ -111,6 +112,13 @@ export const defaultWMConfig: WMConfig = {
       apps: [
         { id: 'tk_demo', name: 'Tcl/Tk Studio', desc: 'Interactive Tk 8.6 demo with buttons, live entry, and canvas', icon: '🪶' },
         { id: 'wish', name: 'wish', desc: 'Interactive Tcl/Tk windowing shell', icon: '🐚' },
+      ],
+    },
+    {
+      name: 'Office & Productivity',
+      icon: '📊',
+      apps: [
+        { id: 'onlyoffice', name: 'ONLYOFFICE', desc: 'ONLYOFFICE Desktop Editors (Docs, Sheets, Slides, PDF)', icon: '📊' },
       ],
     },
     {

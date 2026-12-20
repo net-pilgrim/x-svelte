@@ -1,7 +1,8 @@
-import { OPCODES, GLX_OPCODES } from '../protocol';
+import { GLX_OPCODES } from '../protocol';
 import { BinaryWriter } from '../buffer';
 import { GLXWebGLContext } from '../webgl_glx';
-import { createHandler } from './types';
+import type { ExtensionSubRequest } from '../requests';
+import type { TypedHandlerMap } from './types';
 
 interface GLXContextRecord {
   id: number;
@@ -103,11 +104,8 @@ function writeFBConfig(w: BinaryWriter, id: number, vid: number, doubleBuffer: b
   }
 }
 
-export const handleGLX = createHandler(
-  OPCODES.GLX,
-  'GLX',
-  (server, { client, opcode, dataByte, reader, seq, payload, isLE }) => {
-    const minorOpcode = dataByte;
+export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
+  GLX(server, { minorOpcode, reader, payload }, { client, seq, isLE }) {
     const glxState = getGLXState(server);
 
     switch (minorOpcode) {
@@ -631,7 +629,5 @@ export const handleGLX = createHandler(
         return;
       }
     }
-  }
-);
-
-export const glxHandlers = [handleGLX];
+  },
+};

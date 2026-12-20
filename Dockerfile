@@ -98,6 +98,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     printf 'ServerName 127.0.0.1:6631\n' > /etc/cups/client.conf && \
     rm -rf /var/lib/apt/lists/*
 
+# Install ONLYOFFICE Desktop Editors (native Linux Qt/CEF office suite)
+RUN apt-get update && \
+    curl -fsSL -o /tmp/onlyoffice-desktopeditors_amd64.deb \
+        https://download.onlyoffice.com/install/desktop/editors/linux/onlyoffice-desktopeditors_amd64.deb && \
+    apt-get install -y --no-install-recommends \
+        /tmp/onlyoffice-desktopeditors_amd64.deb \
+        fonts-liberation \
+        fonts-crosextra-carlito \
+        fonts-crosextra-caladea \
+        dbus-x11 && \
+    rm -f /tmp/onlyoffice-desktopeditors_amd64.deb && \
+    rm -rf /var/lib/apt/lists/*
+
 # Copy helper scripts & entrypoint into base image (stable, rarely change)
 COPY --chown=appuser:appuser scripts/ /app/scripts/
 COPY --chown=appuser:appuser entrypoint.sh /app/entrypoint.sh

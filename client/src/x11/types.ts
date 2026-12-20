@@ -33,6 +33,7 @@ export interface X11GC {
   clipXOrigin: number;
   clipYOrigin: number;
   clipMask: XID;
+  clipRects?: Array<{ x: number; y: number; w: number; h: number }>;
   dashOffset: number;
   dashes: number;
   arcMode: number;
@@ -92,6 +93,7 @@ export interface X11Window {
   prevBounds?: { x: number; y: number; width: number; height: number };
   supportsWmDelete?: boolean;
   supportsWmTakeFocus?: boolean;
+  transientFor?: XID;
   zIndex?: number;
 }
 

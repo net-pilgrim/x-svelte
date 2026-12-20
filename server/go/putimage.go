@@ -13,7 +13,30 @@ const (
 	imgCodecJPEG    byte = 1
 	putImageMinPx        = 16384 // 128x128 pixels
 	putImageMaxReq       = 16 * 1024 * 1024
+
+	x11OpDestroyWindow   byte = 4
+	x11OpUnmapWindow     byte = 10
+	x11OpConfigureWindow byte = 12
+	x11OpClearArea       byte = 61
+	x11OpCopyArea        byte = 62
+	x11OpCopyPlane       byte = 63
+	x11OpPolyPoint       byte = 64
+	x11OpPolyFillArc     byte = 71
+	x11OpPutImage        byte = 72
+	x11OpGLX             byte = 143
+	x11GlxSwapBuffers    byte = 11
+	x11FormatZPixmap     byte = 2
 )
+
+func invalidatesFrameCache(op byte) bool {
+	return op == x11OpDestroyWindow ||
+		op == x11OpUnmapWindow ||
+		op == x11OpConfigureWindow ||
+		op == x11OpClearArea ||
+		op == x11OpCopyArea ||
+		op == x11OpCopyPlane ||
+		(op >= x11OpPolyPoint && op <= x11OpPolyFillArc)
+}
 
 type x11FrameEmitter func(frame []byte, isSwap bool)
 
@@ -37,6 +60,9 @@ type x11StreamProcessor struct {
 
 	// Per-drawable rapid-update tracking for adaptive quality
 	drawableHits map[uint32]drawableRate
+	// Per-drawable previous full PutImage frame for dirty bounding-box cropping
+	prevFrames map[uint32]*prevPutFrame
+	hadBrowser bool
 }
 
 type drawableRate struct {
@@ -44,14 +70,29 @@ type drawableRate struct {
 	burst  int
 }
 
+type prevPutFrame struct {
+	width  int
+	height int
+	depth  byte
+	pixels []byte
+}
+
 func newX11StreamProcessor(clientID uint32) *x11StreamProcessor {
 	return &x11StreamProcessor{
 		clientID:     clientID,
 		drawableHits: make(map[uint32]drawableRate),
+		prevFrames:   make(map[uint32]*prevPutFrame),
 	}
 }
 
 func (p *x11StreamProcessor) feed(chunk []byte, allowAdaptive bool, emit x11FrameEmitter) {
+	if allowAdaptive != p.hadBrowser {
+		// Browser connected or disconnected: reset frame diff cache so next PutImage is full
+		if len(p.prevFrames) > 0 {
+			p.prevFrames = make(map[uint32]*prevPutFrame)
+		}
+		p.hadBrowser = allowAdaptive
+	}
 	i := 0
 	rawStart := 0
 	sawSwap := false
@@ -136,7 +177,7 @@ func (p *x11StreamProcessor) feed(chunk []byte, allowAdaptive bool, emit x11Fram
 		}
 		// If we are about to read the first bytes of a potential PutImage (opcode 72),
 		// flush prior raw bytes cleanly so a split header doesn't leak into MsgData if we capture it.
-		if p.hdrLen == 0 && chunk[i] == 72 && allowAdaptive {
+		if p.hdrLen == 0 && chunk[i] == x11OpPutImage && allowAdaptive {
 			flushRaw(reqStartInChunk)
 			p.holdingPutHdr = true
 		}
@@ -190,14 +231,18 @@ func (p *x11StreamProcessor) feed(chunk []byte, allowAdaptive bool, emit x11Fram
 			totalBytes = int(lenWords) * 4
 		}
 
-		if p.hdrBuf[0] == 143 && p.hdrBuf[1] == 11 {
+		if p.hdrBuf[0] == x11OpGLX && p.hdrBuf[1] == x11GlxSwapBuffers {
 			sawSwap = true
+		}
+
+		if len(p.prevFrames) > 0 && invalidatesFrameCache(p.hdrBuf[0]) {
+			p.prevFrames = make(map[uint32]*prevPutFrame)
 		}
 
 		isCandidatePutImage := p.holdingPutHdr &&
 			allowAdaptive &&
-			p.hdrBuf[0] == 72 &&
-			p.hdrBuf[1] == 2 && // ZPixmap
+			p.hdrBuf[0] == x11OpPutImage &&
+			p.hdrBuf[1] == x11FormatZPixmap &&
 			totalBytes >= hdrSize+20+putImageMinPx*4 &&
 			totalBytes <= putImageMaxReq
 
@@ -213,8 +258,12 @@ func (p *x11StreamProcessor) feed(chunk []byte, allowAdaptive bool, emit x11Fram
 			continue
 		}
 
-		// If we held back a non-candidate PutImage header (e.g. small PutImage or XYPixmap), emit its header now
+		// If we held back a non-candidate PutImage header (e.g. small PutImage or XYPixmap),
+		// emit its header now and invalidate cached full frames so small updates are never clobbered by a later diff.
 		if p.holdingPutHdr {
+			if len(p.prevFrames) > 0 {
+				p.prevFrames = make(map[uint32]*prevPutFrame)
+			}
 			p.holdingPutHdr = false
 			pkt := make([]byte, 5+hdrSize)
 			pkt[0] = MsgData
@@ -238,17 +287,196 @@ func (p *x11StreamProcessor) finishPutImage(emit x11FrameEmitter) {
 	p.captureBuf = nil
 	p.captureWant = 0
 
+	// Try cropping large full-frame PutImage down to its tight dirty bounding box
+	if cropped, croppedHdr, ok := p.cropDirtyPutImage(req, hdrSize); ok {
+		req = cropped
+		hdrSize = croppedHdr
+	}
+
 	if blit := p.tryEncodePutImage(req, hdrSize); blit != nil {
 		emit(blit, false)
 		return
 	}
 
-	// Fallback: send original lossless PutImage as MsgData (zstd-compressed downstream)
+	// Fallback: send lossless PutImage as MsgData (zstd-compressed downstream)
 	pkt := make([]byte, 5+len(req))
 	pkt[0] = MsgData
 	binary.BigEndian.PutUint32(pkt[1:5], p.clientID)
 	copy(pkt[5:], req)
 	emit(pkt, false)
+}
+
+// cropDirtyPutImage compares a large 24/32-bit ZPixmap PutImage against the previous
+// frame sent for the same drawable and returns a smaller standard PutImage covering
+// only the tight dirty bounding box (keeping X11 sequence numbers 100% intact).
+func (p *x11StreamProcessor) cropDirtyPutImage(req []byte, hdrSize int) ([]byte, int, bool) {
+	if len(req) < hdrSize+20 {
+		return nil, 0, false
+	}
+	b := req[hdrSize:]
+	var drawable, gc uint32
+	var width, height uint16
+	var dstX, dstY int16
+	if p.isLE {
+		drawable = binary.LittleEndian.Uint32(b[0:4])
+		gc = binary.LittleEndian.Uint32(b[4:8])
+		width = binary.LittleEndian.Uint16(b[8:10])
+		height = binary.LittleEndian.Uint16(b[10:12])
+		dstX = int16(binary.LittleEndian.Uint16(b[12:14]))
+		dstY = int16(binary.LittleEndian.Uint16(b[14:16]))
+	} else {
+		drawable = binary.BigEndian.Uint32(b[0:4])
+		gc = binary.BigEndian.Uint32(b[4:8])
+		width = binary.BigEndian.Uint16(b[8:10])
+		height = binary.BigEndian.Uint16(b[10:12])
+		dstX = int16(binary.BigEndian.Uint16(b[12:14]))
+		dstY = int16(binary.BigEndian.Uint16(b[14:16]))
+	}
+	leftPad := b[16]
+	depth := b[17]
+	if leftPad != 0 || (depth != 24 && depth != 32) {
+		return nil, 0, false
+	}
+	w, h := int(width), int(height)
+	stride := w * 4
+	pixels := b[20:]
+	if w <= 0 || h <= 0 || len(pixels) < stride*h {
+		return nil, 0, false
+	}
+	pixels = pixels[:stride*h]
+
+	prev := p.prevFrames[drawable]
+	dx, dy := int(dstX), int(dstY)
+
+	if prev == nil || prev.depth != depth || dx < 0 || dy < 0 || dx+w > prev.width || dy+h > prev.height {
+		if dx == 0 && dy == 0 {
+			buf := make([]byte, len(pixels))
+			copy(buf, pixels)
+			p.prevFrames[drawable] = &prevPutFrame{width: w, height: h, depth: depth, pixels: buf}
+		} else {
+			delete(p.prevFrames, drawable)
+		}
+		return nil, 0, false
+	}
+
+	pStride := prev.width * 4
+	// Fast row scan using SIMD bytes.Equal to locate vertical dirty bounds (works for full & sub-rect PutImage)
+	minY, maxY := -1, -1
+	for y := 0; y < h; y++ {
+		pOff := (dy+y)*pStride + dx*4
+		cOff := y * stride
+		if !bytes.Equal(prev.pixels[pOff:pOff+stride], pixels[cOff:cOff+stride]) {
+			if minY == -1 {
+				minY = y
+			}
+			maxY = y
+		}
+	}
+
+	if minY == -1 {
+		// Identical pixels: emit 1x1 PutImage to preserve X11 sequence numbering with ~28 bytes
+		return p.buildPutImageReq(drawable, gc, 1, 1, dstX, dstY, depth, pixels[:4])
+	}
+
+	// Find tight horizontal dirty bounds within [minY..maxY]
+	minX, maxX := w-1, 0
+	for y := minY; y <= maxY; y++ {
+		pOff := (dy+y)*pStride + dx*4
+		cOff := y * stride
+		prevRow := prev.pixels[pOff : pOff+stride]
+		curRow := pixels[cOff : cOff+stride]
+		for x := 0; x < minX; x++ {
+			px := x * 4
+			if prevRow[px] != curRow[px] || prevRow[px+1] != curRow[px+1] || prevRow[px+2] != curRow[px+2] || (depth == 32 && prevRow[px+3] != curRow[px+3]) {
+				minX = x
+				break
+			}
+		}
+		for x := w - 1; x > maxX; x-- {
+			px := x * 4
+			if prevRow[px] != curRow[px] || prevRow[px+1] != curRow[px+1] || prevRow[px+2] != curRow[px+2] || (depth == 32 && prevRow[px+3] != curRow[px+3]) {
+				maxX = x
+				break
+			}
+		}
+		if minX == 0 && maxX == w-1 {
+			break
+		}
+	}
+
+	// Update cached framebuffer for the dirty rows
+	for y := minY; y <= maxY; y++ {
+		pOff := (dy+y)*pStride + dx*4
+		cOff := y * stride
+		copy(prev.pixels[pOff:pOff+stride], pixels[cOff:cOff+stride])
+	}
+
+	dirtyW := maxX - minX + 1
+	dirtyH := maxY - minY + 1
+	if dirtyW <= 0 || dirtyH <= 0 {
+		return p.buildPutImageReq(drawable, gc, 1, 1, dstX, dstY, depth, pixels[:4])
+	}
+	// Only crop if the dirty box saves at least 25% of pixels
+	if dirtyW*dirtyH*4 >= w*h*3 {
+		return nil, 0, false
+	}
+
+	dirtyStride := dirtyW * 4
+	dirtyPixels := make([]byte, dirtyStride*dirtyH)
+	for y := 0; y < dirtyH; y++ {
+		srcOff := (minY+y)*stride + minX*4
+		copy(dirtyPixels[y*dirtyStride:(y+1)*dirtyStride], pixels[srcOff:srcOff+dirtyStride])
+	}
+	return p.buildPutImageReq(drawable, gc, uint16(dirtyW), uint16(dirtyH), int16(dx+minX), int16(dy+minY), depth, dirtyPixels)
+}
+
+func (p *x11StreamProcessor) buildPutImageReq(drawable, gc uint32, w, h uint16, dstX, dstY int16, depth byte, pixels []byte) ([]byte, int, bool) {
+	bodyLen := 20 + len(pixels)
+	useBig := 4+bodyLen > 65535*4
+	hdrSize := 4
+	if useBig {
+		hdrSize = 8
+	}
+	totalLen := hdrSize + bodyLen
+	req := make([]byte, totalLen)
+	req[0] = x11OpPutImage
+	req[1] = x11FormatZPixmap
+	if p.isLE {
+		if useBig {
+			binary.LittleEndian.PutUint16(req[2:4], 0)
+			binary.LittleEndian.PutUint32(req[4:8], uint32(totalLen/4))
+		} else {
+			binary.LittleEndian.PutUint16(req[2:4], uint16(totalLen/4))
+		}
+		b := req[hdrSize:]
+		binary.LittleEndian.PutUint32(b[0:4], drawable)
+		binary.LittleEndian.PutUint32(b[4:8], gc)
+		binary.LittleEndian.PutUint16(b[8:10], w)
+		binary.LittleEndian.PutUint16(b[10:12], h)
+		binary.LittleEndian.PutUint16(b[12:14], uint16(dstX))
+		binary.LittleEndian.PutUint16(b[14:16], uint16(dstY))
+		b[16] = 0
+		b[17] = depth
+		copy(b[20:], pixels)
+	} else {
+		if useBig {
+			binary.BigEndian.PutUint16(req[2:4], 0)
+			binary.BigEndian.PutUint32(req[4:8], uint32(totalLen/4))
+		} else {
+			binary.BigEndian.PutUint16(req[2:4], uint16(totalLen/4))
+		}
+		b := req[hdrSize:]
+		binary.BigEndian.PutUint32(b[0:4], drawable)
+		binary.BigEndian.PutUint32(b[4:8], gc)
+		binary.BigEndian.PutUint16(b[8:10], w)
+		binary.BigEndian.PutUint16(b[10:12], h)
+		binary.BigEndian.PutUint16(b[12:14], uint16(dstX))
+		binary.BigEndian.PutUint16(b[14:16], uint16(dstY))
+		b[16] = 0
+		b[17] = depth
+		copy(b[20:], pixels)
+	}
+	return req, hdrSize, true
 }
 
 func (p *x11StreamProcessor) tryEncodePutImage(req []byte, hdrSize int) []byte {
