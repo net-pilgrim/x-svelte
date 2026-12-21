@@ -263,3 +263,9 @@ To try them locally with `docker compose up -d --build`, `docker-compose.yml` mo
 - `http://localhost:6080/examples/whitelabel-shell.html`
 - `http://localhost:6080/examples/custom-chrome-shell.html`
 - `http://localhost:6080/examples/embedded-display.html`
+
+---
+
+## Commercial & OEM Embedding
+
+`/x-svelte-elements.js` is available under **AGPL-3.0** for open-source and internal evaluation use. If you white-label `<x-svelte-shell>` for proprietary internal portals or embed `<x-svelte-display>` inside a commercial SaaS product or appliance, see [PRICING.md](../PRICING.md) for perpetual cluster/org-wide licenses and OEM/ISV agreements.

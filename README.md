@@ -4,7 +4,7 @@ An in-browser, network-transparent **X11 Release 6/7 Display Server** written in
 
 X-Svelte turns any modern web browser into a full-featured X11 display server capable of running standard Linux graphical applications (`xterm`, `xeyes`, `xcalc`, `xgc`, `oneko`, Tcl/Tk `wish`), full native desktop suites (**ONLYOFFICE Desktop Editors**), hardware-accelerated 3D OpenGL applications (`glxgears` via Indirect GLX → WebGL2), and native Windows GUI applications through **Wine 11** (`notepad.exe`, `winemine.exe`, `wordpad.exe`, `winecfg.exe`, `winefile.exe`, `regedit.exe`)—all with **PulseAudio sound forwarding**, **virtual IPP PDF printing**, **bidirectional clipboard & file transfer**, and **embeddable white-label Web Components** (`<x-svelte-display>` / `<x-svelte-shell>`).
 
-> **Guides & Documentation:** [Platform Comparison (`VS.md`)](VS.md) · [Web Components & White-Label Embedding](docs/WEB_COMPONENTS.md) · [Multi-Tenant Kubernetes Architecture](docs/MULTI_TENANT_ARCHITECTURE.md) · [Client Package Guide](client/README.md)
+> **Guides & Documentation:** [Platform Comparison (`VS.md`)](VS.md) · [Commercial Licensing & Pricing (`PRICING.md`)](PRICING.md) · [Web Components & White-Label Embedding](docs/WEB_COMPONENTS.md) · [Multi-Tenant Kubernetes Architecture](docs/MULTI_TENANT_ARCHITECTURE.md) · [Client Package Guide](client/README.md)
 
 ---
 
@@ -553,12 +553,16 @@ x-svelte/
 ├── Dockerfile.go                   # Alternative multiarch 32/64-bit Wine image
 ├── docker-compose.yml              # Local Docker Compose setup (ports 6080, 6010, 6631)
 ├── entrypoint.sh                   # Container entrypoint (X11 socket, PulseAudio, Wine prefix & My Documents link)
+├── PRICING.md                      # Commercial licensing, OEM embedding & hourly support pricing
 ├── VS.md                           # Comparison vs. Xpra, Cameyo, AppStream 2.0, Guacamole & Kasm
 └── Makefile                        # Build, run, test & Docker targets
 ```
 
 ---
 
-## 📜 License
+## 📜 License & Commercial Licensing
 
-GNU Affero General Public License v3.0 (AGPL-3.0). See [LICENSE](LICENSE) for details.
+X-Svelte is dual-licensed:
+
+- **Community / Open Source — [AGPL-3.0](LICENSE):** Free for personal use, homelabs, evaluation, and AGPL-3.0-compliant deployments.
+- **Commercial Licenses — [PRICING.md](PRICING.md):** Perpetual per-cluster and org-wide commercial licenses (AGPL-3.0 exemption, unlimited users/pods, white-label UI/PWA & Web Components branding, zero telemetry) as well as **OEM / ISV embedding** agreements for integrating `<x-svelte-display>` or `<x-svelte-shell>` into commercial SaaS products or appliances, plus optional pay-as-you-go hourly engineering support.

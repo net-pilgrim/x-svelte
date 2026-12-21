@@ -167,3 +167,9 @@ spec:
 | **Phase 3** | **Ingress & Proxy Integration** | Configure Traefik / Nginx reverse proxy with dynamic WebSocket forwarding (`/ws` & `/ws/audio`) to the per-user pod. |
 | **Phase 4** | **Warm Pool with KEDA (Optional)** | Configure a standby pool of warm pods to achieve sub-second session startup times for new users. |
 | **Phase 5** | **User Quotas & Resource Governance** | Apply Kubernetes ResourceQuotas and LimitRanges per user namespace. |
+
+---
+
+## 7. Commercial Licensing & Deployment Support
+
+Deploying X-Svelte across a multi-tenant Kubernetes cluster for commercial use? See [PRICING.md](../PRICING.md) for **per-cluster / org-wide perpetual commercial licenses** (unlimited pods and users per cluster) and optional pay-as-you-go hourly engineering support for Ingress, SSO/OIDC, PVC, and KEDA setup.

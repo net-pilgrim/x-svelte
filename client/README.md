@@ -42,3 +42,4 @@ npm run check
 - [Root README & Architecture](../README.md)
 - [Web Components & White-Label Embedding Guide](../docs/WEB_COMPONENTS.md)
 - [Platform Comparison (`VS.md`)](../VS.md)
+- [Commercial Licensing & Pricing (`PRICING.md`)](../PRICING.md)

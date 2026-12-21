@@ -64,7 +64,7 @@ flowchart LR
 | **Built-in Multi-Tenancy, SSO & RBAC** | Single-tenant per container (K8s per-user blueprint in `docs/`) | Proxy/auth modules; manual fleet orchestration | **Turnkey** (OIDC, Google Workspace, Okta, Azure AD, Admin Console) | **Turnkey** (SAML 2.0, IAM, Active Directory, AWS Stacks) | **Turnkey** (LDAP, OIDC, SAML, TOTP/MFA, DB RBAC, session recording) | **Turnkey** (OIDC, SAML, LDAP, RBAC, DLP, watermarking, auto-scaling) |
 | **Server Resource Footprint** | **Very Low** (static Go binary; no Xorg/video encoder) | Moderate–High (X server + video encoders) | Medium–High (Windows/Linux VMs + SaaS control plane) | High (dedicated/pooled EC2 VMs) | Low–Medium for gateway (`guacd` + Tomcat) + target hosts | Medium–High (per-user container with Xorg/KasmVNC + control plane) |
 | **Hosting & Lock-in** | Self-hosted anywhere (Docker, K8s, bare metal) | Self-hosted anywhere | SaaS-managed (GCP or self-hosted servers) | **AWS-only** managed service | Self-hosted anywhere | Self-hosted (Docker/K8s) or Kasm Cloud |
-| **License & Pricing** | **AGPL-3.0** (100% open source, free) | **GPLv2+** (server) / **MPL-2.0** (HTML5 client), free | **Commercial / Proprietary** (per-user subscription) | **Commercial / Pay-as-you-go** (instance hours + monthly user/RDS fee) | **Apache-2.0** (100% open source, free) | **KasmVNC: GPLv2**; **Workspaces: Proprietary** (Community free ≤5 sessions, paid Enterprise) |
+| **License & Pricing** | **AGPL-3.0** (Community, free) + **Commercial Perpetual / OEM** ([PRICING.md](PRICING.md)) | **GPLv2+** (server) / **MPL-2.0** (HTML5 client), free | **Commercial / Proprietary** (per-user subscription) | **Commercial / Pay-as-you-go** (instance hours + monthly user/RDS fee) | **Apache-2.0** (100% open source, free) | **KasmVNC: GPLv2**; **Workspaces: Proprietary** (Community free ≤5 sessions, paid Enterprise) |
 
 ---
 
@@ -102,7 +102,7 @@ Both X-Svelte and Google Cameyo reject the "stream a bloated full Windows deskto
 Acquired by Google in 2024, **Cameyo by Google** is a commercial Virtual App Delivery (VAD) platform tightly integrated with ChromeOS and the Google Admin Console. It hosts real **Windows Server** (or Linux) execution instances in Google Cloud or on-premises, runs unmodified desktop software on the server, and streams each app's UI over HTML5—often installed as individual **Progressive Web Apps (PWAs)** pushed to enterprise fleets.
 
 #### Where X-Svelte wins
-- **100% open source and self-hosted:** No per-user SaaS subscriptions, no cloud control plane dependency, and full code visibility under AGPL-3.0.
+- **Open source, self-hosted, & no per-user seat fees:** Free under AGPL-3.0 with optional flat perpetual per-cluster/org-wide or OEM commercial licenses ([PRICING.md](PRICING.md))—no per-user SaaS subscriptions, no cloud control plane dependency, and full code visibility.
 - **No Windows Server or RDS CAL/SAL licensing:** X-Svelte runs Windows apps through **Wine 11** inside a standard Debian Linux container, dramatically lowering licensing and VM infrastructure costs for compatible Win32 apps.
 - **Lightweight container footprint:** A single Linux container with Go + Wine requires a fraction of the RAM, disk, and boot time of Windows Server VMs.
 - **Full customization, white-labeling & Web Component embedding:** Direct access to `config.json`, `<x-svelte-display>` / `<x-svelte-shell>` custom elements, Svelte 5 UI source, Go bridge APIs, and X11 wire inspection.
@@ -155,7 +155,7 @@ Guacamole does **not** host applications or replace a display server itself. Ins
 #### Where Apache Guacamole wins
 - **Multi-protocol bastion / jump-host gateway:** Connects seamlessly to *existing* Windows machines (RDP), Linux/macOS desktops (VNC), and servers/network gear (SSH, Telnet) without installing anything on the endpoints.
 - **Mature enterprise authentication & auditing:** Built-in support for LDAP/Active Directory, SAML, OIDC, CAS, RADIUS, TOTP/Duo MFA, granular RBAC connection groups, and graphical session recording/playback.
-- **Permissive license:** Licensed under **Apache-2.0** (friendly for proprietary commercial embedding), compared to X-Svelte's copyleft **AGPL-3.0**.
+- **Permissive license:** Licensed under **Apache-2.0** (friendly for proprietary commercial embedding without an extra license), whereas X-Svelte uses **AGPL-3.0** for Community and offers paid commercial/OEM licenses ([PRICING.md](PRICING.md)) for proprietary embedding.
 - **Full desktop compatibility:** Works with any existing OS/desktop environment that exposes RDP, VNC, or SSH.
 
 **Bottom line:** Choose **Apache Guacamole** when you need a secure browser gateway/bastion to access *existing* Windows (RDP), Linux (VNC), and SSH infrastructure with enterprise auth and auditing. Choose **X-Svelte** when you want to serve *containerized or direct X11/Wine apps* with a rootless browser desktop and no intermediate Xorg/VNC/RDP layers.
@@ -171,7 +171,7 @@ Kasm runs each user session in an isolated Docker container containing a full de
 
 #### Where X-Svelte wins
 - **No server-side Xorg or WebP frame encoding:** KasmVNC still runs a full X server and continuously compresses screen regions into WebP/JPEG tiles on the server CPU. X-Svelte eliminates server-side rendering/encoding altogether for core X11 and RENDER workloads, yielding significantly lower idle and active CPU/RAM overhead per container.
-- **Fully open source (no session caps):** X-Svelte has no 5-concurrent-session Community Edition cap and no paywalled orchestration features—everything in the repo is AGPL-3.0.
+- **Fully open source (no session caps) + flat commercial option:** X-Svelte has no 5-concurrent-session Community Edition cap and no paywalled features—everything in the repo is AGPL-3.0, with flat one-time per-cluster/org-wide commercial licenses ([PRICING.md](PRICING.md)) instead of per-user monthly fees.
 - **Rootless Svelte 5 compositor, PWA & embeddable Web Components:** Provides a lightweight, customizable web-native window manager and Shadow DOM custom elements (`<x-svelte-display>` / `<x-svelte-shell>`) rather than streaming a nested Linux WM (like XFCE/Openbox) inside a browser canvas.
 - **Client-side WebGL2 3D offload:** Runs Indirect GLX OpenGL apps on the client browser GPU without passing a physical GPU into the server container.
 
@@ -189,7 +189,7 @@ Kasm runs each user session in an isolated Docker container containing a full de
 
 | If your primary goal is... | Best Fit | Why |
 | :--- | :--- | :--- |
-| **Ultra-lightweight self-hosted Linux X11, ONLYOFFICE, or Wine apps in a browser** without running Xorg, VNC, or video encoders on the server | **X-Svelte** | Browser is the X11 server; single static Go binary; native HiDPI Canvas 2D + WebGL2 offload; PulseAudio/IPP/clipboard/files built in; zero Windows licenses; AGPL-3.0. |
+| **Ultra-lightweight self-hosted Linux X11, ONLYOFFICE, or Wine apps in a browser** without running Xorg, VNC, or video encoders on the server | **X-Svelte** | Browser is the X11 server; single static Go binary; native HiDPI Canvas 2D + WebGL2 offload; PulseAudio/IPP/clipboard/files built in; zero Windows licenses; AGPL-3.0 or flat commercial license ([PRICING.md](PRICING.md)). |
 | **Embedding legacy Linux X11 or Wine desktop apps directly inside an existing SaaS or web portal** | **X-Svelte** | Drop-in `<x-svelte-display>` & `<x-svelte-shell>` Web Components with Shadow DOM, CSS theming, slots, focus-scoped input, and cross-host session restore ([docs/WEB_COMPONENTS.md](docs/WEB_COMPONENTS.md)). |
 | **Rootless Linux apps over high-latency WAN**, with bidirectional audio/webcam, full Xorg/Electron support, or native OS window interleaving | **Xpra** | Server-local Xdummy eliminates WAN X11 round-trips; adaptive H.264/WebP codecs; bidirectional audio/webcam; native desktop client. |
 | **Delivering native legacy Windows apps as PWAs** across ChromeOS / enterprise fleets with zero VDI management | **Google Cameyo** | Real Windows Server fidelity, Google Admin Console / OIDC SSO integration, per-app PWAs, managed VAD control plane. |
