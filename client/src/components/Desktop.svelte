@@ -1,11 +1,59 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { serverState } from '../x11/server.svelte';
+  import { onMount, type Snippet } from 'svelte';
+  import { serverState, type X11Server } from '../x11/server.svelte';
   import { KEYBOARD_LAYOUTS } from '../x11/keysyms';
   import type { X11Window } from '../x11/types';
-  import Window from './Window.svelte';
+  import Display, { type PrintJobSummary, type X11WindowSummary } from './Display.svelte';
   import { loadWMConfig, defaultWMConfig, type WMConfig } from '../config/wm-config';
   import svelteIcon from '../assets/svelte.svg';
+
+  interface Props {
+    server?: X11Server;
+    wsUrl?: string;
+    apiBase?: string;
+    configUrl?: string;
+    config?: WMConfig | null;
+    brandTitle?: string;
+    brandIcon?: string;
+    showDock?: boolean;
+    showTaskbar?: boolean;
+    autoConnect?: boolean;
+    captureGlobalKeys?: boolean;
+    autoPrint?: boolean;
+    customElementSlots?: boolean;
+    dockExtra?: Snippet;
+    taskbarExtra?: Snippet;
+    emptyState?: Snippet;
+    onconnect?: () => void;
+    ondisconnect?: () => void;
+    onwindowschange?: (windows: X11WindowSummary[]) => void;
+    onprint?: (job: PrintJobSummary) => void;
+    onsuperseded?: () => void;
+  }
+
+  let {
+    server = serverState,
+    wsUrl = '',
+    apiBase = '',
+    configUrl = '',
+    config = null,
+    brandTitle = 'X11 Applications',
+    brandIcon = '',
+    showDock = true,
+    showTaskbar = true,
+    autoConnect = true,
+    captureGlobalKeys = true,
+    autoPrint = true,
+    customElementSlots = false,
+    dockExtra,
+    taskbarExtra,
+    emptyState,
+    onconnect,
+    ondisconnect,
+    onwindowschange,
+    onprint,
+    onsuperseded,
+  }: Props = $props();
 
   let wmConfig = $state<WMConfig>(defaultWMConfig);
   let showLogs = $state(false);
@@ -14,7 +62,8 @@
   let contextMenuPos = $state({ x: 0, y: 0 });
   let customCmd = $state('');
   let launchStatus = $state<string | null>(null);
-  let workspaceEl = $state<HTMLElement | null>(null);
+  let desktopEl = $state<HTMLElement | null>(null);
+  let displayRef = $state<ReturnType<typeof Display> | null>(null);
   let showClipboard = $state(false);
   let clipboardToast = $state<string | null>(null);
 
@@ -33,15 +82,21 @@
   let uploadingFiles = $state(false);
   let isDragOverFiles = $state(false);
   let fileInputEl = $state<HTMLInputElement | null>(null);
-  let imeInputEl = $state<HTMLTextAreaElement | null>(null);
-  let isComposing = false;
-  let lastKeydownHandled = false;
+
+  function apiUrl(path: string): string {
+    const base = apiBase.replace(/\/+$/, '');
+    return base ? `${base}${path}` : path;
+  }
+
+  function resolveBrandIcon(): string {
+    return brandIcon || svelteIcon;
+  }
 
   async function loadFiles(subPath = filesPath) {
     filesLoading = true;
     try {
       const q = subPath ? `?path=${encodeURIComponent(subPath)}` : '';
-      const res = await fetch(`/api/files${q}`, { credentials: 'same-origin' });
+      const res = await fetch(apiUrl(`/api/files${q}`), { credentials: 'same-origin' });
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
       filesPath = data.path || '';
@@ -61,7 +116,7 @@
       const fd = new FormData();
       for (const f of items) fd.append('files', f, f.name);
       const q = filesPath ? `?path=${encodeURIComponent(filesPath)}` : '';
-      const res = await fetch(`/api/files/upload${q}`, {
+      const res = await fetch(apiUrl(`/api/files/upload${q}`), {
         method: 'POST',
         body: fd,
         credentials: 'same-origin',
@@ -85,7 +140,7 @@
 
   function downloadFile(entry: SharedFileEntry) {
     const a = document.createElement('a');
-    a.href = `/api/files/download?path=${encodeURIComponent(entry.path)}`;
+    a.href = apiUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
     a.download = entry.name;
     document.body.appendChild(a);
     a.click();
@@ -94,7 +149,7 @@
 
   async function deleteFile(entry: SharedFileEntry) {
     try {
-      const res = await fetch(`/api/files?path=${encodeURIComponent(entry.path)}`, {
+      const res = await fetch(apiUrl(`/api/files?path=${encodeURIComponent(entry.path)}`), {
         method: 'DELETE',
         credentials: 'same-origin',
       });
@@ -110,25 +165,6 @@
     const parts = filesPath.split('/').filter(Boolean);
     parts.pop();
     loadFiles(parts.join('/'));
-  }
-
-  function handleWorkspaceDragOver(e: DragEvent) {
-    if (!e.dataTransfer?.types?.includes('Files')) return;
-    e.preventDefault();
-    isDragOverFiles = true;
-  }
-
-  function handleWorkspaceDragLeave(e: DragEvent) {
-    if (e.currentTarget === e.target) {
-      isDragOverFiles = false;
-    }
-  }
-
-  async function handleWorkspaceDrop(e: DragEvent) {
-    if (!e.dataTransfer?.files?.length) return;
-    e.preventDefault();
-    isDragOverFiles = false;
-    await uploadFileList(e.dataTransfer.files);
   }
 
   function formatBytes(bytes: number): string {
@@ -150,7 +186,7 @@
           if (item.types.includes('image/png')) {
             const blob = await item.getType('image/png');
             const buf = new Uint8Array(await blob.arrayBuffer());
-            serverState.setHostClipboardImage(buf);
+            server.setHostClipboardImage(buf);
             showToast(`Synced PNG image (${formatBytes(buf.length)}) from host`);
             return;
           }
@@ -158,7 +194,7 @@
             const blob = await item.getType('text/plain');
             const text = await blob.text();
             if (text) {
-              serverState.setHostClipboardText(text);
+              server.setHostClipboardText(text);
               showToast(`Synced ${text.length} characters from host`);
               return;
             }
@@ -168,7 +204,7 @@
       if (navigator.clipboard?.readText) {
         const text = await navigator.clipboard.readText();
         if (text) {
-          serverState.setHostClipboardText(text);
+          server.setHostClipboardText(text);
           showToast(`Synced ${text.length} characters from host`);
         }
       }
@@ -179,8 +215,8 @@
 
   async function copyToHost() {
     try {
-      if (serverState.clipboardText && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(serverState.clipboardText);
+      if (server.clipboardText && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(server.clipboardText);
         showToast('Copied to host clipboard!');
       }
     } catch {
@@ -215,7 +251,7 @@
 
   function isAppRunning(app: DockApp): boolean {
     if (!app.titlePattern) return false;
-    for (const win of serverState.windows.values()) {
+    for (const win of server.windows.values()) {
       if (win.mapped && app.titlePattern.test(win.title)) {
         return true;
       }
@@ -225,10 +261,10 @@
 
   function handleDockClick(app: DockApp) {
     if (app.titlePattern) {
-      for (const win of serverState.windows.values()) {
+      for (const win of server.windows.values()) {
         if (win.mapped && app.titlePattern.test(win.title)) {
           if (win.minimized) win.minimized = false;
-          serverState.focusWindow(win.id);
+          server.focusWindow(win.id);
           return;
         }
       }
@@ -242,8 +278,8 @@
     if (win.width <= 1 && win.height <= 1) return false;
 
     // Check _NET_WM_STATE for _NET_WM_STATE_SKIP_TASKBAR
-    const stateAtom = serverState.atoms.getId('_NET_WM_STATE');
-    const skipAtom = serverState.atoms.getId('_NET_WM_STATE_SKIP_TASKBAR');
+    const stateAtom = server.atoms.getId('_NET_WM_STATE');
+    const skipAtom = server.atoms.getId('_NET_WM_STATE_SKIP_TASKBAR');
     if (stateAtom && skipAtom && win.properties.has(stateAtom)) {
       const prop = win.properties.get(stateAtom);
       if (prop && prop.data) {
@@ -259,112 +295,112 @@
   }
 
   let topLevelWindows = $derived(
-    Array.from(serverState.windows.values()).filter(
+    Array.from(server.windows.values()).filter(
       (w) => w.isTopLevel && w.mapped && (w.overrideRedirect || (w.width > 1 && w.height > 1))
     )
   );
 
   let allWindows = $derived(
-    Array.from(serverState.windows.values()).filter(isTaskbarWindow)
+    Array.from(server.windows.values()).filter(isTaskbarWindow)
   );
 
-  function syncWorkspaceMetrics() {
-    if (workspaceEl) {
-      const rect = workspaceEl.getBoundingClientRect();
-      serverState.workspaceRect = {
-        left: rect.left,
-        top: rect.top,
-        width: rect.width,
-        height: rect.height,
-      };
-      serverState.updateScreenDimensions(Math.round(rect.width), Math.round(rect.height));
-    } else if (typeof window !== 'undefined') {
-      serverState.updateScreenDimensions(window.innerWidth, window.innerHeight);
+  $effect(() => {
+    if (config) {
+      wmConfig = config;
+    } else {
+      const url = configUrl || undefined;
+      const base = apiBase;
+      void loadWMConfig(url, base)
+        .then((loaded) => {
+          wmConfig = loaded;
+        })
+        .catch(() => {});
     }
-  }
-
-  onMount(() => {
-    serverState.initKeyboardLayout();
-    (async () => {
-      try {
-        wmConfig = await loadWMConfig();
-      } catch {}
-    })();
-
-    syncWorkspaceMetrics();
-    (async () => {
-      try {
-        await fetch('/api/session', { credentials: 'same-origin' });
-      } catch {}
-      serverState.connect();
-    })();
-
-    const handleGlobalPaste = (e: ClipboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') && !target.classList.contains('x11-dummy-input')) {
-        return;
-      }
-      const items = e.clipboardData?.items;
-      if (items) {
-        for (const item of items) {
-          if (item.type === 'image/png') {
-            const blob = item.getAsFile();
-            if (blob) {
-              blob.arrayBuffer().then((ab) => {
-                const bytes = new Uint8Array(ab);
-                serverState.setHostClipboardImage(bytes);
-                showToast(`Host PNG ready (${formatBytes(bytes.length)})`);
-              });
-              return;
-            }
-          }
-        }
-      }
-      const text = e.clipboardData?.getData('text/plain');
-      if (text) {
-        serverState.setHostClipboardText(text);
-        showToast(`Host clipboard ready (${text.length} chars)`);
-      }
-    };
-    window.addEventListener('paste', handleGlobalPaste);
-
-    return () => {
-      window.removeEventListener('paste', handleGlobalPaste);
-    };
   });
 
-  async function launchApp(app: string) {
+  onMount(() => {
+    // Config and connection are managed reactively above and inside <Display>
+  });
+
+  export async function launchApp(app: string) {
     showHarness = false;
     launchStatus = `Launching ${app}...`;
     try {
-      const res = await fetch(`/api/launch?app=${encodeURIComponent(app)}`);
-      const data = await res.json();
+      const data = displayRef
+        ? await displayRef.launch(app)
+        : await (await fetch(apiUrl(`/api/launch?app=${encodeURIComponent(app)}`), { credentials: 'same-origin' })).json();
       launchStatus = `Started ${data.app} on ${data.display}`;
       setTimeout(() => (launchStatus = null), 4000);
+      return data;
     } catch (err) {
       launchStatus = `Error: ${err}`;
       setTimeout(() => (launchStatus = null), 4000);
+      throw err;
     }
   }
 
-  async function killAllApps() {
+  export async function killAllApps() {
     launchStatus = 'Terminating all apps...';
     try {
-      const res = await fetch('/api/kill-all');
-      const data = await res.json();
+      const data = displayRef
+        ? await displayRef.killAll()
+        : await (await fetch(apiUrl('/api/kill-all'), { credentials: 'same-origin' })).json();
       launchStatus = `Terminated ${data.count} apps`;
       setTimeout(() => (launchStatus = null), 4000);
+      return data;
     } catch (err) {
       launchStatus = `Error: ${err}`;
       setTimeout(() => (launchStatus = null), 4000);
+      throw err;
     }
+  }
+
+  export function connect(explicitWsUrl?: string) {
+    return displayRef?.connect(explicitWsUrl);
+  }
+
+  export function disconnect() {
+    displayRef?.disconnect();
+  }
+
+  export function focusWindow(id: number) {
+    displayRef?.focusWindow(id);
+  }
+
+  export function getServer(): X11Server {
+    return server;
+  }
+
+  export function getWindows(): X11WindowSummary[] {
+    return displayRef?.getWindows() ?? [];
+  }
+
+  export function toggleAppDrawer(open?: boolean) {
+    showHarness = open ?? !showHarness;
+  }
+
+  export function toggleFilesDrawer(open?: boolean) {
+    showFiles = open ?? !showFiles;
+    if (showFiles) {
+      showClipboard = false;
+      void loadFiles(filesPath);
+    }
+  }
+
+  export function toggleClipboardDrawer(open?: boolean) {
+    showClipboard = open ?? !showClipboard;
+    if (showClipboard) showFiles = false;
+  }
+
+  export function toggleLogsDrawer(open?: boolean) {
+    showLogs = open ?? !showLogs;
   }
 
   async function runSanitySuite() {
     launchStatus = 'Launching Sanity Suite...';
     const suite = ['xlogo', 'xclock', 'xeyes', 'xcalc', 'xterm'];
     for (const app of suite) {
-      await launchApp(app);
+      await launchApp(app).catch(() => {});
       await new Promise((r) => setTimeout(r, 350));
     }
   }
@@ -372,9 +408,18 @@
   function handleCustomLaunch(e: SubmitEvent) {
     e.preventDefault();
     if (customCmd.trim()) {
-      launchApp(customCmd.trim());
+      void launchApp(customCmd.trim()).catch(() => {});
       customCmd = '';
     }
+  }
+
+  function pathMatchesSelector(e: Event, selector: string): boolean {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+    for (const node of path) {
+      if (node instanceof Element && node.matches(selector)) return true;
+    }
+    const target = e.target as HTMLElement | null;
+    return Boolean(target?.closest?.(selector));
   }
 
   function handleWorkspaceContextMenu(e: MouseEvent) {
@@ -383,157 +428,37 @@
       return;
     }
     e.preventDefault();
-    if (target?.closest?.('.x11-window, .wm-dock, .desktop-taskbar, .harness-drawer, .log-drawer')) {
+    if (pathMatchesSelector(e, '.x11-window, .wm-dock, .desktop-taskbar, .harness-drawer, .log-drawer, .files-drawer, .clipboard-drawer')) {
       return;
     }
-    contextMenuPos = { x: e.clientX, y: e.clientY };
+    const rect = desktopEl?.getBoundingClientRect();
+    contextMenuPos = {
+      x: rect ? e.clientX - rect.left : e.clientX,
+      y: rect ? e.clientY - rect.top : e.clientY,
+    };
     showContextMenu = true;
   }
 </script>
 
 <svelte:window
-  oncontextmenu={handleWorkspaceContextMenu}
-  onresize={() => {
-    syncWorkspaceMetrics();
-  }}
-  onpointermove={(e) => {
-    if (workspaceEl) {
-      const rect = workspaceEl.getBoundingClientRect();
-      serverState.workspaceRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
-    }
-    serverState.updateRootPointer(e.clientX, e.clientY, e.buttons);
-    if (serverState.pointerGrab && !(e.target as HTMLElement)?.closest?.('.x11-viewport')) {
-      serverState.handlePointerMotion(serverState.pointerGrab.grabWindowId, e);
-    }
-  }}
   onpointerdown={(e) => {
-    if (showContextMenu && !(e.target as HTMLElement)?.closest?.('.wm-context-menu')) {
+    if (showContextMenu && !pathMatchesSelector(e, '.wm-context-menu')) {
       showContextMenu = false;
-    }
-    if (workspaceEl) {
-      const rect = workspaceEl.getBoundingClientRect();
-      serverState.workspaceRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
-    }
-    serverState.updateRootPointer(e.clientX, e.clientY, e.buttons);
-    if (serverState.pointerGrab && !(e.target as HTMLElement)?.closest?.('.x11-viewport')) {
-      serverState.handleButtonEvent(serverState.pointerGrab.grabWindowId, e, true);
-    }
-  }}
-  onpointerup={(e) => {
-    if (workspaceEl) {
-      const rect = workspaceEl.getBoundingClientRect();
-      serverState.workspaceRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
-    }
-    serverState.updateRootPointer(e.clientX, e.clientY, e.buttons);
-    if (serverState.pointerGrab && !(e.target as HTMLElement)?.closest?.('.x11-viewport')) {
-      serverState.handleButtonEvent(serverState.pointerGrab.grabWindowId, e, false);
-    }
-  }}
-  onblur={() => serverState.releaseAllKeys()}
-  onkeydown={(e) => {
-    const target = e.target as HTMLElement | null;
-    if (
-      target &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') &&
-      !target.classList.contains('x11-dummy-input')
-    ) {
-      return;
-    }
-    if (isComposing || e.isComposing || e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified' || e.keyCode === 229) {
-      lastKeydownHandled = false;
-      return;
-    }
-    const winId = serverState.keyboardGrab?.grabWindowId || serverState.inputFocusWindowId || serverState.activeWindowId || (topLevelWindows.length > 0 ? topLevelWindows[topLevelWindows.length - 1].id : null);
-    if (winId) {
-      // Prevent browser default actions (scrolling, menus, tabbing, quick-find, app shortcuts)
-      // while leaving Ctrl+V (paste event for clipboard sync) and browser DevTools untouched.
-      const isNavOrFn =
-        ['Backspace', 'Tab', 'Enter', 'Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape',
-         'Home', 'End', 'PageUp', 'PageDown', 'Insert', 'Delete', 'ContextMenu',
-         'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11'].includes(e.code) ||
-        (!e.ctrlKey && !e.altKey && !e.metaKey && (e.code === 'Slash' || e.code === 'Quote'));
-      const isAppCtrlShortcut =
-        e.ctrlKey && !e.metaKey &&
-        !(e.code === 'KeyV') &&
-        !(e.shiftKey && ['KeyI', 'KeyJ'].includes(e.code)) &&
-        ['KeyA', 'KeyB', 'KeyC', 'KeyD', 'KeyE', 'KeyF', 'KeyG', 'KeyH', 'KeyI', 'KeyK',
-         'KeyL', 'KeyN', 'KeyO', 'KeyP', 'KeyS', 'KeyU', 'KeyW', 'KeyX', 'KeyY', 'KeyZ'].includes(e.code);
-      if (isNavOrFn || e.altKey || isAppCtrlShortcut) {
-        e.preventDefault();
-      }
-      lastKeydownHandled = true;
-      serverState.handleKeyEvent(winId, e, true);
-    }
-  }}
-  onkeyup={(e) => {
-    const target = e.target as HTMLElement | null;
-    if (
-      target &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') &&
-      !target.classList.contains('x11-dummy-input')
-    ) {
-      return;
-    }
-    lastKeydownHandled = false;
-    if (isComposing || e.isComposing || e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified' || e.keyCode === 229) {
-      return;
-    }
-    const winId = serverState.keyboardGrab?.grabWindowId || serverState.inputFocusWindowId || serverState.activeWindowId || (topLevelWindows.length > 0 ? topLevelWindows[topLevelWindows.length - 1].id : null);
-    if (winId) {
-      if (e.code === 'AltLeft' || e.code === 'AltRight') {
-        e.preventDefault();
-      }
-      serverState.handleKeyEvent(winId, e, false);
     }
   }}
 />
 
-<div class="x11-desktop">
-  <!-- Hidden IME / Mobile Keyboard Input Capture -->
-  <textarea
-    bind:this={imeInputEl}
-    class="x11-dummy-input"
-    aria-label="X11 keyboard and IME input"
-    autocomplete="off"
-    autocapitalize="off"
-    spellcheck="false"
-    oncompositionstart={() => {
-      isComposing = true;
-    }}
-    oncompositionend={(e) => {
-      isComposing = false;
-      const text = e.data || imeInputEl?.value || '';
-      if (imeInputEl) imeInputEl.value = '';
-      if (text) serverState.handleTextInput(text);
-    }}
-    oninput={(e) => {
-      if (isComposing) return;
-      const ie = e as unknown as InputEvent;
-      if (!lastKeydownHandled) {
-        if (ie.inputType === 'insertText' && ie.data) {
-          serverState.handleTextInput(ie.data);
-        } else if (ie.inputType === 'deleteContentBackward') {
-          serverState.sendKeycodeTap(22);
-        } else if (ie.inputType === 'insertLineBreak') {
-          serverState.sendKeycodeTap(36);
-        }
-      }
-      lastKeydownHandled = false;
-      if (imeInputEl) imeInputEl.value = '';
-    }}
-  ></textarea>
-
-  <!-- WindowMaker 48px Left Edge Dock -->
-  <aside class="wm-dock" aria-label="WindowMaker Dock">
+{#snippet defaultDock()}
+  <aside class="wm-dock" part="dock" aria-label="WindowMaker Dock">
     <div class="wm-dock-group">
       <!-- The Clip (Root Menu / Suite Launcher) -->
       <button
         class="wm-dock-tile clip"
         class:active={showHarness}
         onclick={() => (showHarness = !showHarness)}
-        title="Application Drawer & Test Suite (Svelte)"
+        title="{brandTitle} Drawer"
       >
-        <img src={svelteIcon} class="wm-dock-svg-icon" alt="Apps" />
+        <img src={resolveBrandIcon()} class="wm-dock-svg-icon" alt="Apps" />
         <span class="wm-dock-label">Apps</span>
       </button>
 
@@ -546,7 +471,7 @@
           onclick={() => handleDockClick(app)}
           title="{app.name} ({app.id})"
         >
-          {#if app.icon && (app.icon.startsWith('/') || app.icon.endsWith('.svg') || app.icon.endsWith('.png'))}
+          {#if app.icon && (app.icon.startsWith('/') || app.icon.startsWith('http') || app.icon.startsWith('data:') || app.icon.endsWith('.svg') || app.icon.endsWith('.png'))}
             <img src={app.icon} class="wm-dock-svg-icon" alt="" />
           {:else}
             <span class="wm-dock-icon">{app.icon}</span>
@@ -557,13 +482,19 @@
           {/if}
         </button>
       {/each}
+
+      {#if dockExtra}
+        {@render dockExtra()}
+      {:else if customElementSlots}
+        <svelte:element this={'slot'} name="dock-extra"></svelte:element>
+      {/if}
     </div>
 
     <div class="wm-dock-group wm-dock-bottom">
       <!-- Terminate All Apps -->
       <button
         class="wm-dock-tile"
-        onclick={killAllApps}
+        onclick={() => void killAllApps().catch(() => {})}
         title="Terminate all running apps"
       >
         <span class="wm-dock-icon">🛑</span>
@@ -574,13 +505,7 @@
       <button
         class="wm-dock-tile"
         class:active={showFiles}
-        onclick={() => {
-          showFiles = !showFiles;
-          if (showFiles) {
-            showClipboard = false;
-            loadFiles(filesPath);
-          }
-        }}
+        onclick={() => toggleFilesDrawer()}
         title="Upload & Download Files (~/files)"
       >
         <span class="wm-dock-icon">📁</span>
@@ -594,15 +519,12 @@
       <button
         class="wm-dock-tile"
         class:active={showClipboard}
-        onclick={() => {
-          showClipboard = !showClipboard;
-          if (showClipboard) showFiles = false;
-        }}
-        title="Clipboard Manager & Sync ({serverState.clipboardText ? serverState.clipboardText.length + ' chars' : 'Empty'})"
+        onclick={() => toggleClipboardDrawer()}
+        title="Clipboard Manager & Sync ({server.clipboardText ? server.clipboardText.length + ' chars' : 'Empty'})"
       >
         <span class="wm-dock-icon">📋</span>
         <span class="wm-dock-label">Clip</span>
-        {#if serverState.clipboardText}
+        {#if server.clipboardText}
           <span class="wm-dock-led" title="Clipboard has content"></span>
         {/if}
       </button>
@@ -612,341 +534,40 @@
         class="wm-dock-tile"
         class:active={showLogs}
         onclick={() => (showLogs = !showLogs)}
-        title="X11 Wire Protocol Logs ({serverState.logEntries.length})"
+        title="X11 Wire Protocol Logs ({server.logEntries.length})"
       >
         <span class="wm-dock-icon">📜</span>
         <span class="wm-dock-label">Logs</span>
-        {#if serverState.logEntries.length > 0}
-          <span class="wm-dock-badge">{Math.min(serverState.logEntries.length, 99)}</span>
+        {#if server.logEntries.length > 0}
+          <span class="wm-dock-badge">{Math.min(server.logEntries.length, 99)}</span>
         {/if}
       </button>
 
       <!-- Connection Status Tile -->
       <div
         class="wm-dock-tile status-tile"
-        title={serverState.connected ? 'Bridge Connected (DISPLAY=:10)' : 'Connecting to X11 bridge...'}
+        title={server.connected ? 'Bridge Connected (DISPLAY=:10)' : 'Connecting to X11 bridge...'}
       >
-        <span class="wm-dock-icon">{serverState.connected ? '⚡' : '🔌'}</span>
-        <span class="wm-dock-label">{serverState.connected ? ':10' : 'OFF'}</span>
-        <span class="wm-status-pip" class:connected={serverState.connected}></span>
+        <span class="wm-dock-icon">{server.connected ? '⚡' : '🔌'}</span>
+        <span class="wm-dock-label">{server.connected ? ':10' : 'OFF'}</span>
+        <span class="wm-status-pip" class:connected={server.connected}></span>
       </div>
     </div>
   </aside>
+{/snippet}
 
-  {#if launchStatus}
-    <div class="launch-toast">{launchStatus}</div>
-  {/if}
-
-  {#if serverState.pendingPrintJobs.length > 0}
-    <div class="print-toast-stack">
-      {#each serverState.pendingPrintJobs as job (job.id)}
-        <div class="print-toast">
-          <span class="print-toast-title" title={job.title}>
-            🖨️ {job.title} ({Math.max(1, Math.round(job.bytes / 1024))} KB)
-          </span>
-          <div class="print-toast-actions">
-            <button class="print-toast-btn primary" onclick={() => serverState.triggerBrowserPrint(job)}>Print</button>
-            <a class="print-toast-btn" href={job.url} target="_blank" rel="noopener">PDF</a>
-            <button class="print-toast-btn" onclick={() => serverState.dismissPrintJob(job.id)} aria-label="Dismiss">✕</button>
-          </div>
-        </div>
-      {/each}
-    </div>
-  {/if}
-
-  {#if serverState.sessionSuperseded}
-    <div class="session-superseded-banner">
-      <div class="superseded-content">
-        <span class="superseded-icon">⚠️</span>
-        <div class="superseded-text">
-          <div class="superseded-title">Session Active in Another Tab</div>
-          <div class="superseded-desc">Another browser tab took over this X11 desktop session to avoid conflicts.</div>
-        </div>
-      </div>
-      <button class="btn-takeover" onclick={() => { serverState.sessionSuperseded = false; serverState.connect(); }}>
-        Take Over Session
-      </button>
-    </div>
-  {/if}
-
-  <!-- Workspace Desktop -->
-  <main
-    class="desktop-workspace"
-    bind:this={workspaceEl}
-    oncontextmenu={handleWorkspaceContextMenu}
-    onwheel={(e) => {
-      if (serverState.pointerGrab && !(e.target as HTMLElement)?.closest?.('.x11-viewport')) {
-        serverState.handleWheelEvent(serverState.pointerGrab.grabWindowId, e);
-      }
-    }}
-    ondragover={handleWorkspaceDragOver}
-    ondragleave={handleWorkspaceDragLeave}
-    ondrop={handleWorkspaceDrop}
-  >
-    {#if isDragOverFiles}
-      <div class="drop-overlay">
-        <div class="drop-overlay-card">
-          <span class="drop-overlay-icon">📤</span>
-          <div class="drop-overlay-text">
-            Drop files to upload to <code>~/files{filesPath ? '/' + filesPath : ''}</code>
-          </div>
-        </div>
-      </div>
-    {/if}
-    {#if (wmConfig.initialPopup?.enabled ?? true) && topLevelWindows.length === 0}
-      <div class="empty-state">
-        <div class="empty-card">
-          <div class="empty-icon">{wmConfig.initialPopup?.icon || '🧪'}</div>
-          <h2>{wmConfig.initialPopup?.title || 'X11 Test Harness & Application Suite'}</h2>
-          <p class="empty-desc">
-            {wmConfig.initialPopup?.description || 'X11 display server listening on DISPLAY=:10. Choose an application or launch the full sanity suite.'}
-          </p>
-          <div class="launch-suggestions">
-            <div class="suggested-buttons">
-              {#if wmConfig.initialPopup?.suggestedApps && wmConfig.initialPopup.suggestedApps.length > 0}
-                {#each wmConfig.initialPopup.suggestedApps as sugg}
-                  <button
-                    class="btn-hero"
-                    class:primary={sugg.primary}
-                    onclick={() => sugg.isSuite ? runSanitySuite() : launchApp(sugg.id)}
-                  >
-                    {sugg.name}
-                  </button>
-                {/each}
-              {:else}
-                <button class="btn-hero primary" onclick={runSanitySuite}>
-                  🚀 Run Sanity Suite (5 Apps)
-                </button>
-                <button class="btn-hero" onclick={() => launchApp('xterm')}>
-                  📟 xterm
-                </button>
-                <button class="btn-hero" onclick={() => launchApp('xgc')}>
-                  🎨 xgc
-                </button>
-              {/if}
-              <button class="btn-hero" onclick={() => (showHarness = true)}>
-                🧪 Browse All Apps
-              </button>
-            </div>
-          </div>
-          {#if wmConfig.initialPopup?.hint}
-            <div class="terminal-hint">
-              <span>CLI Test Harness Script:</span>
-              <code>{wmConfig.initialPopup.hint}</code>
-            </div>
-          {/if}
-        </div>
-      </div>
-    {/if}
-
-    <!-- Top Level Windows -->
-    {#each topLevelWindows as win (win.id)}
-      <Window {win} />
-    {/each}
-
-    <!-- App Test Harness Drawer -->
-    {#if showHarness}
-      <aside class="harness-drawer">
-        <div class="harness-header">
-          <div class="harness-title-group">
-            <img src={svelteIcon} class="harness-title-icon" alt="Svelte" />
-            <span class="harness-title">X11 Applications</span>
-            <span class="harness-badge">{wmConfig.allApplications.reduce((acc, c) => acc + c.apps.length, 0)} apps</span>
-          </div>
-          <div class="harness-header-actions">
-            <button class="btn-action btn-suite" onclick={runSanitySuite} title="Launch xlogo, xclock, xeyes, xcalc, xterm simultaneously">
-              🚀 Suite
-            </button>
-            <button class="btn-action btn-kill" onclick={killAllApps} title="Kill all launched applications">
-              🛑 Kill
-            </button>
-            <button class="btn-close-harness" onclick={() => (showHarness = false)}>✕</button>
-          </div>
-        </div>
-        <form class="harness-custom-form" onsubmit={handleCustomLaunch}>
-          <input
-            type="text"
-            placeholder="Run custom command (e.g. xcalc)"
-            bind:value={customCmd}
-            class="input-custom-harness"
-          />
-          <button type="submit" class="btn-custom-run">Run</button>
-        </form>
-        <div class="harness-body">
-          {#each wmConfig.allApplications as cat}
-            <div class="harness-category">
-              <h4 class="category-title">{cat.icon} {cat.name}</h4>
-              <div class="category-grid">
-                {#each cat.apps as app}
-                  <button class="app-tile" onclick={() => launchApp(app.id)}>
-                    {#if app.icon && (app.icon.startsWith('/') || app.icon.endsWith('.svg') || app.icon.endsWith('.png'))}
-                      <img src={app.icon} class="tile-svg-icon" alt="" />
-                    {:else}
-                      <span class="tile-icon">{app.icon}</span>
-                    {/if}
-                    <div class="tile-content">
-                      <span class="tile-name">{app.name}</span>
-                      <span class="tile-desc">{app.desc}</span>
-                    </div>
-                  </button>
-                {/each}
-              </div>
-            </div>
-          {/each}
-        </div>
-      </aside>
-    {/if}
-
-    <!-- Protocol Log Drawer -->
-    {#if showLogs}
-      <aside class="log-drawer">
-        <div class="log-header">
-          <span>X11 Protocol Wire Activity</span>
-          <button class="btn-close-log" onclick={() => (showLogs = false)}>✕</button>
-        </div>
-        <div class="log-body">
-          {#each serverState.logEntries.slice().reverse() as log (log.id)}
-            <div class="log-row {log.type}">
-              <span class="log-time">{log.time}</span>
-              <span class="log-msg">{log.msg}</span>
-            </div>
-          {/each}
-        </div>
-      </aside>
-    {/if}
-
-    <!-- File Transfer Drawer -->
-    {#if showFiles}
-      <aside class="files-drawer">
-        <div class="clipboard-header">
-          <div class="clipboard-header-title">
-            <span>📁 Shared Files</span>
-            <span class="clipboard-len">~/files{filesPath ? '/' + filesPath : ''}</span>
-          </div>
-          <div class="files-header-actions">
-            {#if filesPath}
-              <button class="btn-icon-sm" onclick={goUpDirectory} title="Up one folder">↑</button>
-            {/if}
-            <button class="btn-icon-sm" onclick={() => loadFiles(filesPath)} title="Refresh">↻</button>
-            <button class="btn-close-clipboard" onclick={() => (showFiles = false)}>✕</button>
-          </div>
-        </div>
-        <div class="clipboard-body">
-          <p class="clipboard-hint">
-            Drop files anywhere on the desktop or upload below. Accessible to Linux apps at <code>~/files</code> and Wine apps in <code>My Documents</code>.
-          </p>
-          <input
-            type="file"
-            multiple
-            class="hidden-file-input"
-            bind:this={fileInputEl}
-            onchange={(e) => {
-              const input = e.currentTarget as HTMLInputElement;
-              if (input.files) uploadFileList(input.files);
-              input.value = '';
-            }}
-          />
-          <div class="clipboard-actions">
-            <button
-              class="clip-action-btn primary"
-              onclick={() => fileInputEl?.click()}
-              disabled={uploadingFiles}
-            >
-              {uploadingFiles ? '⏳ Uploading...' : '📤 Upload Files'}
-            </button>
-          </div>
-          <div class="files-list">
-            {#if filesLoading}
-              <div class="files-empty">Loading...</div>
-            {:else if fileEntries.length === 0}
-              <div class="files-empty">No files yet. Upload a file or save one from an app.</div>
-            {:else}
-              {#each fileEntries as entry (entry.path)}
-                <div class="file-row">
-                  {#if entry.is_dir}
-                    <button class="file-name-btn" onclick={() => loadFiles(entry.path)}>
-                      <span>📂</span>
-                      <span class="file-name">{entry.name}</span>
-                    </button>
-                    <span class="file-size">folder</span>
-                  {:else}
-                    <span class="file-label">
-                      <span>📄</span>
-                      <span class="file-name" title={entry.name}>{entry.name}</span>
-                    </span>
-                    <span class="file-size">{formatBytes(entry.size)}</span>
-                    <div class="file-row-actions">
-                      <button class="btn-icon-sm" onclick={() => downloadFile(entry)} title="Download">⬇</button>
-                      <button class="btn-icon-sm danger" onclick={() => deleteFile(entry)} title="Delete">🗑</button>
-                    </div>
-                  {/if}
-                </div>
-              {/each}
-            {/if}
-          </div>
-        </div>
-      </aside>
-    {/if}
-
-    <!-- Clipboard Manager Drawer -->
-    {#if showClipboard}
-      <aside class="clipboard-drawer">
-        <div class="clipboard-header">
-          <div class="clipboard-header-title">
-            <span>📋 Bidirectional Clipboard</span>
-            <span class="clipboard-len">{serverState.clipboardText ? serverState.clipboardText.length + ' chars' : 'Empty'}</span>
-          </div>
-          <button class="btn-close-clipboard" onclick={() => (showClipboard = false)}>✕</button>
-        </div>
-        <div class="clipboard-body">
-          <p class="clipboard-hint">
-            Bidirectional text & PNG sync (supports large INCR payloads). Copy in X11/Wine apps or paste from host.
-          </p>
-          {#if serverState.clipboardImageUrl}
-            <img src={serverState.clipboardImageUrl} alt="Clipboard PNG preview" class="clipboard-img-preview" />
-          {/if}
-          <textarea
-            class="clipboard-textarea"
-            bind:value={serverState.clipboardText}
-            oninput={(e) => serverState.setHostClipboardText((e.target as HTMLTextAreaElement).value)}
-            placeholder="Clipboard is empty. Copy text in any X11/Wine app or paste host text here..."
-            rows="5"
-          ></textarea>
-          <div class="clipboard-actions">
-            <button class="clip-action-btn primary" onclick={pasteFromHost}>
-              📥 Paste from Host
-            </button>
-            <button class="clip-action-btn" onclick={copyToHost} disabled={!serverState.clipboardText}>
-              📤 Copy to Host
-            </button>
-            <button class="clip-action-btn danger" onclick={() => serverState.setHostClipboardText('')} disabled={!serverState.clipboardText}>
-              🧹 Clear
-            </button>
-          </div>
-        </div>
-      </aside>
-    {/if}
-
-    <!-- Toast Notification -->
-    {#if clipboardToast}
-      <div class="clipboard-toast">
-        {clipboardToast}
-      </div>
-    {/if}
-  </main>
-
-  <!-- Bottom Taskbar -->
-  <footer class="desktop-taskbar">
+{#snippet defaultTaskbar()}
+  <footer class="desktop-taskbar" part="taskbar">
     <div class="taskbar-windows">
       {#each allWindows as win (win.id)}
         <button
           class="taskbar-item"
-          class:active={serverState.activeWindowId === win.id && !win.minimized}
+          class:active={server.activeWindowId === win.id && !win.minimized}
           onclick={() => {
             if (win.minimized) {
               win.minimized = false;
             }
-            serverState.focusWindow(win.id);
+            server.focusWindow(win.id);
           }}
         >
           <span class="taskbar-dot">●</span>
@@ -956,19 +577,24 @@
     </div>
 
     <div class="taskbar-stats">
+      {#if taskbarExtra}
+        {@render taskbarExtra()}
+      {:else if customElementSlots}
+        <svelte:element this={'slot'} name="taskbar-extra"></svelte:element>
+      {/if}
       <div class="taskbar-kbd" title="Keyboard Layout & IME Input">
         <button
           class="kbd-ime-btn"
-          onclick={() => imeInputEl?.focus({ preventScroll: true })}
+          onclick={() => displayRef?.focusInput()}
           title="Focus IME / On-screen Keyboard"
           aria-label="Focus IME / On-screen Keyboard"
         >⌨️</button>
         <select
           class="kbd-layout-select"
-          value={serverState.keyboardLayout}
+          value={server.keyboardLayout}
           onchange={(e) => {
-            serverState.setKeyboardLayout((e.currentTarget as HTMLSelectElement).value);
-            imeInputEl?.focus({ preventScroll: true });
+            server.setKeyboardLayout((e.currentTarget as HTMLSelectElement).value);
+            displayRef?.focusInput();
           }}
           aria-label="Keyboard layout"
         >
@@ -977,15 +603,406 @@
           {/each}
         </select>
       </div>
-      <span class="taskbar-bw" title="Session total — RX: {formatBytes(serverState.bandwidth.rxTotal)} | TX: {formatBytes(serverState.bandwidth.txTotal)}">
-        <span class="bw-rx">↓ {formatBytes(serverState.bandwidth.rxBps)}/s</span>
-        <span class="bw-tx">↑ {formatBytes(serverState.bandwidth.txBps)}/s</span>
+      <span class="taskbar-bw" title="Session total — RX: {formatBytes(server.bandwidth.rxTotal)} | TX: {formatBytes(server.bandwidth.txTotal)}">
+        <span class="bw-rx">↓ {formatBytes(server.bandwidth.rxBps)}/s</span>
+        <span class="bw-tx">↑ {formatBytes(server.bandwidth.txBps)}/s</span>
       </span>
-      <span>Clients: {serverState.clients.size}</span>
-      <span>Windows: {serverState.windows.size}</span>
+      <span>Clients: {server.clients.size}</span>
+      <span>Windows: {server.windows.size}</span>
       <span class="clock">{new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
     </div>
   </footer>
+{/snippet}
+
+<div
+  class="x11-desktop"
+  role="application"
+  aria-label="X-Svelte Desktop"
+  bind:this={desktopEl}
+>
+  <!-- Optional Top Header Slot -->
+  {#if customElementSlots}
+    <svelte:element this={'slot'} name="header" class="slot-header"></svelte:element>
+  {/if}
+
+  <!-- Left Dock (replaceable via slot="dock") -->
+  {#if customElementSlots}
+    <svelte:element this={'slot'} name="dock" class="slot-dock">
+      {#if showDock}
+        {@render defaultDock()}
+      {/if}
+    </svelte:element>
+  {:else if showDock}
+    {@render defaultDock()}
+  {/if}
+
+  <!-- Workspace Desktop (backed by reusable Display component) -->
+  <main class="desktop-workspace" part="workspace">
+    {#if launchStatus}
+      <div class="launch-toast">{launchStatus}</div>
+    {/if}
+
+    {#if server.pendingPrintJobs.length > 0}
+      <div class="print-toast-stack">
+        {#each server.pendingPrintJobs as job (job.id)}
+          <div class="print-toast">
+            <span class="print-toast-title" title={job.title}>
+              🖨️ {job.title} ({Math.max(1, Math.round(job.bytes / 1024))} KB)
+            </span>
+            <div class="print-toast-actions">
+              <button class="print-toast-btn primary" onclick={() => server.triggerBrowserPrint(job)}>Print</button>
+              <a class="print-toast-btn" href={job.url} target="_blank" rel="noopener">PDF</a>
+              <button class="print-toast-btn" onclick={() => server.dismissPrintJob(job.id)} aria-label="Dismiss">✕</button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    {#if server.sessionSuperseded}
+      <div class="session-superseded-banner">
+        <div class="superseded-content">
+          <span class="superseded-icon">⚠️</span>
+          <div class="superseded-text">
+            <div class="superseded-title">Session Active in Another Tab</div>
+            <div class="superseded-desc">Another browser tab took over this X11 desktop session to avoid conflicts.</div>
+          </div>
+        </div>
+        <button class="btn-takeover" onclick={() => { server.sessionSuperseded = false; void connect(); }}>
+          Take Over Session
+        </button>
+      </div>
+    {/if}
+
+    <Display
+      bind:this={displayRef}
+      {server}
+      {wsUrl}
+      {apiBase}
+      {autoConnect}
+      {captureGlobalKeys}
+      {autoPrint}
+      {onconnect}
+      {ondisconnect}
+      {onwindowschange}
+      {onprint}
+      {onsuperseded}
+      ontoast={showToast}
+      onworkspacecontextmenu={handleWorkspaceContextMenu}
+      onfilesdrop={(files) => void uploadFileList(files)}
+      ondragstatechange={(dragging) => (isDragOverFiles = dragging)}
+    >
+      {#if isDragOverFiles}
+        <div class="drop-overlay">
+          <div class="drop-overlay-card">
+            <span class="drop-overlay-icon">📤</span>
+            <div class="drop-overlay-text">
+              Drop files to upload to <code>~/files{filesPath ? '/' + filesPath : ''}</code>
+            </div>
+          </div>
+        </div>
+      {/if}
+      {#if (wmConfig.initialPopup?.enabled ?? true) && topLevelWindows.length === 0}
+        <div class="empty-state">
+          {#if emptyState}
+            {@render emptyState()}
+          {:else if customElementSlots}
+            <svelte:element this={'slot'} name="empty-state">
+              <div class="empty-card">
+                <div class="empty-icon">{wmConfig.initialPopup?.icon || '🧪'}</div>
+                <h2>{wmConfig.initialPopup?.title || 'X11 Test Harness & Application Suite'}</h2>
+                <p class="empty-desc">
+                  {wmConfig.initialPopup?.description || 'X11 display server listening on DISPLAY=:10. Choose an application or launch the full sanity suite.'}
+                </p>
+                <div class="launch-suggestions">
+                  <div class="suggested-buttons">
+                    {#if wmConfig.initialPopup?.suggestedApps && wmConfig.initialPopup.suggestedApps.length > 0}
+                      {#each wmConfig.initialPopup.suggestedApps as sugg}
+                        <button
+                          class="btn-hero"
+                          class:primary={sugg.primary}
+                          onclick={() => sugg.isSuite ? runSanitySuite() : void launchApp(sugg.id).catch(() => {})}
+                        >
+                          {sugg.name}
+                        </button>
+                      {/each}
+                    {:else}
+                      <button class="btn-hero primary" onclick={runSanitySuite}>
+                        🚀 Run Sanity Suite (5 Apps)
+                      </button>
+                      <button class="btn-hero" onclick={() => void launchApp('xterm').catch(() => {})}>
+                        📟 xterm
+                      </button>
+                      <button class="btn-hero" onclick={() => void launchApp('xgc').catch(() => {})}>
+                        🎨 xgc
+                      </button>
+                    {/if}
+                    <button class="btn-hero" onclick={() => (showHarness = true)}>
+                      🧪 Browse All Apps
+                    </button>
+                  </div>
+                </div>
+                {#if wmConfig.initialPopup?.hint}
+                  <div class="terminal-hint">
+                    <span>CLI Test Harness Script:</span>
+                    <code>{wmConfig.initialPopup.hint}</code>
+                  </div>
+                {/if}
+              </div>
+            </svelte:element>
+          {:else}
+            <div class="empty-card">
+              <div class="empty-icon">{wmConfig.initialPopup?.icon || '🧪'}</div>
+              <h2>{wmConfig.initialPopup?.title || 'X11 Test Harness & Application Suite'}</h2>
+              <p class="empty-desc">
+                {wmConfig.initialPopup?.description || 'X11 display server listening on DISPLAY=:10. Choose an application or launch the full sanity suite.'}
+              </p>
+              <div class="launch-suggestions">
+                <div class="suggested-buttons">
+                  {#if wmConfig.initialPopup?.suggestedApps && wmConfig.initialPopup.suggestedApps.length > 0}
+                    {#each wmConfig.initialPopup.suggestedApps as sugg}
+                      <button
+                        class="btn-hero"
+                        class:primary={sugg.primary}
+                        onclick={() => sugg.isSuite ? runSanitySuite() : void launchApp(sugg.id).catch(() => {})}
+                      >
+                        {sugg.name}
+                      </button>
+                    {/each}
+                  {:else}
+                    <button class="btn-hero primary" onclick={runSanitySuite}>
+                      🚀 Run Sanity Suite (5 Apps)
+                    </button>
+                    <button class="btn-hero" onclick={() => void launchApp('xterm').catch(() => {})}>
+                      📟 xterm
+                    </button>
+                    <button class="btn-hero" onclick={() => void launchApp('xgc').catch(() => {})}>
+                      🎨 xgc
+                    </button>
+                  {/if}
+                  <button class="btn-hero" onclick={() => (showHarness = true)}>
+                    🧪 Browse All Apps
+                  </button>
+                </div>
+              </div>
+              {#if wmConfig.initialPopup?.hint}
+                <div class="terminal-hint">
+                  <span>CLI Test Harness Script:</span>
+                  <code>{wmConfig.initialPopup.hint}</code>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </Display>
+
+    <!-- App Test Harness Drawer -->
+  {#if showHarness}
+    <aside class="harness-drawer" part="drawer">
+      <div class="harness-header">
+        <div class="harness-title-group">
+          <img src={resolveBrandIcon()} class="harness-title-icon" alt="" />
+          <span class="harness-title">{brandTitle}</span>
+          <span class="harness-badge">{wmConfig.allApplications.reduce((acc, c) => acc + c.apps.length, 0)} apps</span>
+        </div>
+        <div class="harness-header-actions">
+          <button class="btn-action btn-suite" onclick={runSanitySuite} title="Launch xlogo, xclock, xeyes, xcalc, xterm simultaneously">
+            🚀 Suite
+          </button>
+          <button class="btn-action btn-kill" onclick={() => void killAllApps().catch(() => {})} title="Kill all launched applications">
+            🛑 Kill
+          </button>
+          <button class="btn-close-harness" onclick={() => (showHarness = false)}>✕</button>
+        </div>
+      </div>
+      <form class="harness-custom-form" onsubmit={handleCustomLaunch}>
+        <input
+          type="text"
+          placeholder="Run custom command (e.g. xcalc)"
+          bind:value={customCmd}
+          class="input-custom-harness"
+        />
+        <button type="submit" class="btn-custom-run">Run</button>
+      </form>
+      <div class="harness-body">
+        {#each wmConfig.allApplications as cat}
+          <div class="harness-category">
+            <h4 class="category-title">{cat.icon} {cat.name}</h4>
+            <div class="category-grid">
+              {#each cat.apps as app}
+                <button class="app-tile" onclick={() => void launchApp(app.id).catch(() => {})}>
+                  {#if app.icon && (app.icon.startsWith('/') || app.icon.startsWith('http') || app.icon.startsWith('data:') || app.icon.endsWith('.svg') || app.icon.endsWith('.png'))}
+                    <img src={app.icon} class="tile-svg-icon" alt="" />
+                  {:else}
+                    <span class="tile-icon">{app.icon}</span>
+                  {/if}
+                  <div class="tile-content">
+                    <span class="tile-name">{app.name}</span>
+                    <span class="tile-desc">{app.desc}</span>
+                  </div>
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/each}
+      </div>
+    </aside>
+  {/if}
+
+  <!-- Protocol Log Drawer -->
+  {#if showLogs}
+    <aside class="log-drawer">
+      <div class="log-header">
+        <span>X11 Protocol Wire Activity</span>
+        <button class="btn-close-log" onclick={() => (showLogs = false)}>✕</button>
+      </div>
+      <div class="log-body">
+        {#each server.logEntries.slice().reverse() as log (log.id)}
+          <div class="log-row {log.type}">
+            <span class="log-time">{log.time}</span>
+            <span class="log-msg">{log.msg}</span>
+          </div>
+        {/each}
+      </div>
+    </aside>
+  {/if}
+
+  <!-- File Transfer Drawer -->
+  {#if showFiles}
+    <aside class="files-drawer">
+      <div class="clipboard-header">
+        <div class="clipboard-header-title">
+          <span>📁 Shared Files</span>
+          <span class="clipboard-len">~/files{filesPath ? '/' + filesPath : ''}</span>
+        </div>
+        <div class="files-header-actions">
+          {#if filesPath}
+            <button class="btn-icon-sm" onclick={goUpDirectory} title="Up one folder">↑</button>
+          {/if}
+          <button class="btn-icon-sm" onclick={() => loadFiles(filesPath)} title="Refresh">↻</button>
+          <button class="btn-close-clipboard" onclick={() => (showFiles = false)}>✕</button>
+        </div>
+      </div>
+      <div class="clipboard-body">
+        <p class="clipboard-hint">
+          Drop files anywhere on the desktop or upload below. Accessible to Linux apps at <code>~/files</code> and Wine apps in <code>My Documents</code>.
+        </p>
+        <input
+          type="file"
+          multiple
+          class="hidden-file-input"
+          bind:this={fileInputEl}
+          onchange={(e) => {
+            const input = e.currentTarget as HTMLInputElement;
+            if (input.files) uploadFileList(input.files);
+            input.value = '';
+          }}
+        />
+        <div class="clipboard-actions">
+          <button
+            class="clip-action-btn primary"
+            onclick={() => fileInputEl?.click()}
+            disabled={uploadingFiles}
+          >
+            {uploadingFiles ? '⏳ Uploading...' : '📤 Upload Files'}
+          </button>
+        </div>
+        <div class="files-list">
+          {#if filesLoading}
+            <div class="files-empty">Loading...</div>
+          {:else if fileEntries.length === 0}
+            <div class="files-empty">No files yet. Upload a file or save one from an app.</div>
+          {:else}
+            {#each fileEntries as entry (entry.path)}
+              <div class="file-row">
+                {#if entry.is_dir}
+                  <button class="file-name-btn" onclick={() => loadFiles(entry.path)}>
+                    <span>📂</span>
+                    <span class="file-name">{entry.name}</span>
+                  </button>
+                  <span class="file-size">folder</span>
+                {:else}
+                  <span class="file-label">
+                    <span>📄</span>
+                    <span class="file-name" title={entry.name}>{entry.name}</span>
+                  </span>
+                  <span class="file-size">{formatBytes(entry.size)}</span>
+                  <div class="file-row-actions">
+                    <button class="btn-icon-sm" onclick={() => downloadFile(entry)} title="Download">⬇</button>
+                    <button class="btn-icon-sm danger" onclick={() => deleteFile(entry)} title="Delete">🗑</button>
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
+    </aside>
+  {/if}
+
+  <!-- Clipboard Manager Drawer -->
+  {#if showClipboard}
+    <aside class="clipboard-drawer">
+      <div class="clipboard-header">
+        <div class="clipboard-header-title">
+          <span>📋 Bidirectional Clipboard</span>
+          <span class="clipboard-len">{server.clipboardText ? server.clipboardText.length + ' chars' : 'Empty'}</span>
+        </div>
+        <button class="btn-close-clipboard" onclick={() => (showClipboard = false)}>✕</button>
+      </div>
+      <div class="clipboard-body">
+        <p class="clipboard-hint">
+          Bidirectional text & PNG sync (supports large INCR payloads). Copy in X11/Wine apps or paste from host.
+        </p>
+        {#if server.clipboardImageUrl}
+          <img src={server.clipboardImageUrl} alt="Clipboard PNG preview" class="clipboard-img-preview" />
+        {/if}
+        <textarea
+          class="clipboard-textarea"
+          bind:value={server.clipboardText}
+          oninput={(e) => server.setHostClipboardText((e.target as HTMLTextAreaElement).value)}
+          placeholder="Clipboard is empty. Copy text in any X11/Wine app or paste host text here..."
+          rows="5"
+        ></textarea>
+        <div class="clipboard-actions">
+          <button class="clip-action-btn primary" onclick={pasteFromHost}>
+            📥 Paste from Host
+          </button>
+          <button class="clip-action-btn" onclick={copyToHost} disabled={!server.clipboardText}>
+            📤 Copy to Host
+          </button>
+          <button class="clip-action-btn danger" onclick={() => server.setHostClipboardText('')} disabled={!server.clipboardText}>
+            🧹 Clear
+          </button>
+        </div>
+      </div>
+    </aside>
+  {/if}
+
+    <!-- Toast Notification -->
+    {#if clipboardToast}
+      <div class="clipboard-toast">
+        {clipboardToast}
+      </div>
+    {/if}
+  </main>
+
+  <!-- Optional Right Sidebar Slot -->
+  {#if customElementSlots}
+    <svelte:element this={'slot'} name="sidebar" class="slot-sidebar"></svelte:element>
+  {/if}
+
+  <!-- Bottom Taskbar (replaceable via slot="taskbar") -->
+  {#if customElementSlots}
+    <svelte:element this={'slot'} name="taskbar" class="slot-taskbar">
+      {#if showTaskbar}
+        {@render defaultTaskbar()}
+      {/if}
+    </svelte:element>
+  {:else if showTaskbar}
+    {@render defaultTaskbar()}
+  {/if}
 
   <!-- Desktop Context Menu (WindowMaker Root Menu) -->
   {#if showContextMenu}
@@ -1003,7 +1020,7 @@
               handleDockClick(item);
             }}
           >
-            {#if item.icon && (item.icon.startsWith('/') || item.icon.endsWith('.svg') || item.icon.endsWith('.png'))}
+            {#if item.icon && (item.icon.startsWith('/') || item.icon.startsWith('http') || item.icon.startsWith('data:') || item.icon.endsWith('.svg') || item.icon.endsWith('.png'))}
               <img src={item.icon} class="context-svg-icon" alt="" />
             {:else}
               <span class="context-icon">{item.icon}</span>
@@ -1022,7 +1039,7 @@
             showHarness = true;
           }}
         >
-          <img src={svelteIcon} class="context-svg-icon" alt="Svelte" />
+          <img src={resolveBrandIcon()} class="context-svg-icon" alt="" />
           <span class="context-label">All Applications...</span>
         </button>
         <button
@@ -1040,7 +1057,7 @@
           class="wm-context-item danger"
           onclick={() => {
             showContextMenu = false;
-            killAllApps();
+            void killAllApps().catch(() => {});
           }}
         >
           <span class="context-icon">🛑</span>
@@ -1053,26 +1070,67 @@
 
 <style>
   .x11-desktop {
-    width: 100vw;
-    height: 100vh;
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "header header header"
+      "dock workspace sidebar"
+      "dock taskbar taskbar";
+    overflow: hidden;
+    background: var(--xs-bg, radial-gradient(circle at 50% 30%, #1e1e2e 0%, #11111b 100%));
+    color: var(--xs-text, #cdd6f4);
+    font-family: var(--xs-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif);
+    box-sizing: border-box;
+  }
+
+  .slot-header {
+    grid-area: header;
+    display: block;
+    min-width: 0;
+    z-index: 9100;
+  }
+
+  .slot-dock {
+    grid-area: dock;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
-    background: radial-gradient(circle at 50% 30%, #1e1e2e 0%, #11111b 100%);
-    color: #cdd6f4;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    min-height: 0;
+    z-index: 9000;
+  }
+
+  .slot-sidebar {
+    grid-area: sidebar;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    z-index: 9000;
+  }
+
+  .slot-taskbar {
+    grid-area: taskbar;
+    display: block;
+    min-width: 0;
+    z-index: 9000;
+  }
+
+  .slot-dock::slotted(*),
+  .slot-sidebar::slotted(*) {
+    flex: 1;
+    min-height: 0;
   }
 
   /* WindowMaker Left Dock with Translucent Background & 5px Spacing */
   .wm-dock {
-    position: fixed;
-    top: 0;
-    left: 0;
+    grid-area: dock;
     width: var(--wm-dock-width, 58px);
-    height: 100vh;
+    height: 100%;
     padding: 5px;
     box-sizing: border-box;
-    background: rgba(24, 25, 29, 0.75);
+    background: var(--xs-dock-bg, rgba(24, 25, 29, 0.75));
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
     border-right: 1px solid rgba(255, 255, 255, 0.08);
@@ -1282,9 +1340,9 @@
   }
 
   .launch-toast {
-    position: fixed;
+    position: absolute;
     top: 10px;
-    left: calc(var(--wm-dock-width, 58px) + 10px);
+    left: 10px;
     background: rgba(24, 26, 30, 0.85);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
@@ -1300,7 +1358,7 @@
   }
 
   .print-toast-stack {
-    position: fixed;
+    position: absolute;
     top: 12px;
     right: 12px;
     display: flex;
@@ -1356,7 +1414,7 @@
   }
 
   .session-superseded-banner {
-    position: fixed;
+    position: absolute;
     top: 16px;
     left: 50%;
     transform: translateX(-50%);
@@ -1426,12 +1484,13 @@
 
   /* App Test Harness Drawer with Translucent Background */
   .harness-drawer {
-    position: fixed;
+    position: absolute;
     top: 0;
-    left: var(--wm-dock-width, 58px);
-    bottom: 26px;
+    left: 0;
+    bottom: 0;
     width: 440px;
-    background: rgba(20, 22, 28, 0.80);
+    max-width: 100%;
+    background: var(--xs-drawer-bg, rgba(20, 22, 28, 0.80));
     backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
     border-right: 1px solid rgba(255, 255, 255, 0.12);
@@ -1621,11 +1680,10 @@
   }
 
   .desktop-workspace {
-    position: fixed;
-    top: 0;
-    left: var(--wm-dock-width, 58px);
-    right: 0;
-    bottom: 26px;
+    grid-area: workspace;
+    position: relative;
+    min-width: 0;
+    min-height: 0;
     overflow: hidden;
   }
 
@@ -1687,7 +1745,7 @@
   }
 
   .btn-hero {
-    background: #89b4fa;
+    background: var(--xs-accent, #89b4fa);
     color: #11111b;
     border: none;
     border-radius: 8px;
@@ -1724,10 +1782,11 @@
 
   /* Log Drawer with Translucent Background */
   .log-drawer {
-    position: fixed;
-    bottom: 26px;
-    left: var(--wm-dock-width, 58px);
+    position: absolute;
+    bottom: 0;
+    left: 0;
     width: 500px;
+    max-width: 100%;
     height: 320px;
     background: rgba(17, 18, 22, 0.80);
     backdrop-filter: blur(16px);
@@ -1793,12 +1852,9 @@
 
   /* Bottom Taskbar with Translucent Background */
   .desktop-taskbar {
-    position: fixed;
-    bottom: 0;
-    left: var(--wm-dock-width, 58px);
-    right: 0;
-    height: 26px;
-    background: rgba(20, 21, 26, 0.75);
+    grid-area: taskbar;
+    height: var(--wm-taskbar-height, 26px);
+    background: var(--xs-taskbar-bg, rgba(20, 21, 26, 0.75));
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
     border-top: 1px solid rgba(255, 255, 255, 0.08);
@@ -1838,13 +1894,13 @@
 
   .taskbar-item.active {
     background: #313244;
-    border-color: #89b4fa;
+    border-color: var(--xs-accent, #89b4fa);
     color: #fff;
   }
 
   .taskbar-dot {
     font-size: 8px;
-    color: #89b4fa;
+    color: var(--xs-accent, #89b4fa);
   }
 
   .taskbar-title {
@@ -1868,7 +1924,7 @@
 
   /* Desktop Context Menu (WindowMaker Root Menu) */
   .wm-context-menu {
-    position: fixed;
+    position: absolute;
     z-index: 9999;
     min-width: 200px;
     background: rgba(24, 25, 32, 0.85);
@@ -1953,10 +2009,11 @@
 
   /* Clipboard Drawer */
   .clipboard-drawer {
-    position: fixed;
-    bottom: 26px;
-    left: var(--wm-dock-width, 58px);
+    position: absolute;
+    bottom: 0;
+    left: 0;
     width: 440px;
+    max-width: 100%;
     background: rgba(17, 18, 22, 0.85);
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
@@ -2085,10 +2142,11 @@
 
   /* File Transfer Drawer & Drop Overlay */
   .files-drawer {
-    position: fixed;
-    bottom: 26px;
-    left: var(--wm-dock-width, 58px);
+    position: absolute;
+    bottom: 0;
+    left: 0;
     width: 460px;
+    max-width: 100%;
     max-height: 440px;
     background: rgba(17, 18, 22, 0.88);
     backdrop-filter: blur(16px);
@@ -2256,14 +2314,14 @@
 
   /* Toast Notification */
   .clipboard-toast {
-    position: fixed;
-    bottom: 40px;
+    position: absolute;
+    bottom: 14px;
     left: 50%;
     transform: translateX(-50%);
     background: rgba(30, 30, 46, 0.95);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
-    border: 1px solid #89b4fa;
+    border: 1px solid var(--xs-accent, #89b4fa);
     color: #cdd6f4;
     font-size: 12px;
     font-weight: 500;
@@ -2291,19 +2349,6 @@
 
   .bw-tx {
     color: #79c0ff;
-  }
-
-  .x11-dummy-input {
-    position: fixed;
-    left: -9999px;
-    top: 0;
-    width: 1px;
-    height: 1px;
-    opacity: 0;
-    pointer-events: none;
-    border: 0;
-    padding: 0;
-    resize: none;
   }
 
   .taskbar-kbd {

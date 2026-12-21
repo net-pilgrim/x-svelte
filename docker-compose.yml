@@ -13,4 +13,6 @@ services:
       - CUPS_SERVER=127.0.0.1:6631
       - WINEDEBUG=-all
     shm_size: "512m"
+    volumes:
+      - ./examples:/app/client/dist/examples:ro
     restart: unless-stopped

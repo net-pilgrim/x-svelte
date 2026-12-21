@@ -20,6 +20,9 @@ interface GLXServerState {
 }
 
 const glxStates = new WeakMap<object, GLXServerState>();
+export function resetGLXState(server: object) {
+  glxStates.delete(server);
+}
 function getGLXState(server: object): GLXServerState {
   let s = glxStates.get(server);
   if (!s) {

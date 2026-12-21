@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Custom Chrome Slots — X-Svelte Shell</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        background: #090d16;
+        color: #e2e8f0;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+
+      x-svelte-shell {
+        --xs-bg: radial-gradient(circle at 50% 35%, #162033 0%, #090d16 100%);
+        --xs-accent: #22d3ee;
+      }
+
+      /* Injected Top Header */
+      .my-header {
+        height: 46px;
+        padding: 0 16px;
+        background: #0f172a;
+        border-bottom: 1px solid #1e293b;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .my-header input {
+        width: 240px;
+        padding: 5px 10px;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #090d16;
+        color: #f8fafc;
+      }
+
+      /* Injected Left Sidebar (replaces default dock via slot="dock") */
+      .my-left-nav {
+        width: 190px;
+        height: 100%;
+        padding: 12px;
+        background: #0b1120;
+        border-right: 1px solid #1e293b;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      /* Injected Right Sidebar (slot="sidebar") */
+      .my-right-panel {
+        width: 230px;
+        height: 100%;
+        padding: 12px;
+        background: #0b1120;
+        border-left: 1px solid #1e293b;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        font-size: 13px;
+      }
+
+      /* Injected Bottom Taskbar (replaces default taskbar via slot="taskbar") */
+      .my-taskbar {
+        height: 36px;
+        padding: 0 12px;
+        background: #0f172a;
+        border-top: 1px solid #1e293b;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .nav-title {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #64748b;
+        margin: 6px 0 2px;
+      }
+
+      button {
+        padding: 7px 10px;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #e2e8f0;
+        cursor: pointer;
+        font-size: 12px;
+        text-align: left;
+      }
+
+      button:hover { background: #334155; }
+      button.active { border-color: #22d3ee; color: #22d3ee; }
+
+      .taskbar-tabs {
+        display: flex;
+        gap: 6px;
+        overflow-x: auto;
+      }
+
+      .badge {
+        font-size: 11px;
+        color: #94a3b8;
+      }
+
+      .badge.ok { color: #4ade80; }
+    </style>
+  </head>
+  <body>
+    <x-svelte-shell id="shell" config='{"initialPopup":{"enabled":false},"menu":[],"allApplications":[]}'>
+      <!-- Custom top bar -->
+      <header slot="header" class="my-header">
+        <strong>My Custom Portal Shell</strong>
+        <input id="host-filter" type="text" placeholder="Host search (stays focused)" />
+        <span id="conn-badge" class="badge">Connecting...</span>
+      </header>
+
+      <!-- Custom left sidebar replacing default WindowMaker dock -->
+      <nav slot="dock" class="my-left-nav">
+        <div class="nav-title">Apps</div>
+        <button data-launch="xcalc">🔢 Calculator</button>
+        <button data-launch="xclock">🕒 Clock</button>
+        <button data-launch="xterm">📟 Terminal</button>
+        <button data-launch="wine_notepad">📄 Notepad</button>
+
+        <div class="nav-title">Shell Drawers</div>
+        <button id="btn-files">📁 Shared Files</button>
+        <button id="btn-clip">📋 Clipboard</button>
+        <button id="btn-logs">📜 Wire Logs</button>
+        <button id="btn-kill">🛑 Kill All</button>
+      </nav>
+
+      <!-- Custom right inspector sidebar -->
+      <aside slot="sidebar" class="my-right-panel">
+        <div class="nav-title">Session Inspector</div>
+        <div id="win-count">Open windows: 0</div>
+        <div class="nav-title">Event Log</div>
+        <pre id="event-log" style="margin:0; font-size:11px; color:#94a3b8; white-space:pre-wrap; overflow:auto; flex:1;"></pre>
+      </aside>
+
+      <!-- Custom bottom taskbar replacing default taskbar -->
+      <footer slot="taskbar" class="my-taskbar">
+        <div id="taskbar-tabs" class="taskbar-tabs">
+          <span class="badge">No open windows</span>
+        </div>
+        <span class="badge">Custom Slotted Taskbar</span>
+      </footer>
+    </x-svelte-shell>
+
+    <script type="module">
+      import '/x-svelte-elements.js';
+
+      const shell = document.getElementById('shell');
+      const connBadge = document.getElementById('conn-badge');
+      const taskbarTabs = document.getElementById('taskbar-tabs');
+      const winCount = document.getElementById('win-count');
+      const eventLog = document.getElementById('event-log');
+
+      function log(msg) {
+        const ts = new Date().toLocaleTimeString();
+        eventLog.textContent = `[${ts}] ${msg}\n` + eventLog.textContent;
+      }
+
+      shell.addEventListener('x11-connect', () => {
+        connBadge.textContent = '● Connected';
+        connBadge.className = 'badge ok';
+        log('Connected to X11 bridge');
+      });
+
+      shell.addEventListener('x11-disconnect', () => {
+        connBadge.textContent = '○ Disconnected';
+        connBadge.className = 'badge';
+        log('Disconnected');
+      });
+
+      shell.addEventListener('x11-windows', (e) => {
+        const windows = e.detail.windows;
+        winCount.textContent = `Open windows: ${windows.length}`;
+        taskbarTabs.replaceChildren();
+        if (windows.length === 0) {
+          const span = document.createElement('span');
+          span.className = 'badge';
+          span.textContent = 'No open windows';
+          taskbarTabs.appendChild(span);
+          return;
+        }
+        for (const w of windows) {
+          const btn = document.createElement('button');
+          btn.textContent = w.title;
+          if (w.active) btn.className = 'active';
+          btn.addEventListener('click', () => shell.focusWindow(w.id));
+          taskbarTabs.appendChild(btn);
+        }
+        log(`Windows updated (${windows.length})`);
+      });
+
+      for (const btn of document.querySelectorAll('[data-launch]')) {
+        btn.addEventListener('click', () => {
+          const app = btn.dataset.launch;
+          log(`Launching ${app}...`);
+          shell.launch(app);
+        });
+      }
+
+      document.getElementById('btn-files').addEventListener('click', () => shell.toggleFilesDrawer());
+      document.getElementById('btn-clip').addEventListener('click', () => shell.toggleClipboardDrawer());
+      document.getElementById('btn-logs').addEventListener('click', () => shell.toggleLogsDrawer());
+      document.getElementById('btn-kill').addEventListener('click', () => shell.killAll());
+    </script>
+  </body>
+</html>

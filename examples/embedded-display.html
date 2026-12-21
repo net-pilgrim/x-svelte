@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Embedded X-Svelte Display inside a Host App</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        background: #0f172a;
+        color: #e2e8f0;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+
+      .app-layout {
+        display: grid;
+        grid-template-columns: 260px 1fr;
+        grid-template-rows: 52px 1fr;
+        height: 100vh;
+      }
+
+      header {
+        grid-column: 1 / -1;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 16px;
+        background: #1e293b;
+        border-bottom: 1px solid #334155;
+      }
+
+      header input {
+        width: 260px;
+        padding: 6px 10px;
+        border-radius: 6px;
+        border: 1px solid #475569;
+        background: #0f172a;
+        color: #f8fafc;
+      }
+
+      aside {
+        padding: 16px;
+        background: #111827;
+        border-right: 1px solid #334155;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      aside h3 {
+        margin: 8px 0 4px;
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #94a3b8;
+      }
+
+      button {
+        padding: 8px 12px;
+        border-radius: 6px;
+        border: 1px solid #334155;
+        background: #1e293b;
+        color: #f8fafc;
+        cursor: pointer;
+        text-align: left;
+      }
+
+      button:hover { background: #334155; }
+      button.danger { border-color: #be123c; color: #fda4af; }
+
+      .status {
+        font-size: 12px;
+        color: #94a3b8;
+      }
+
+      .status.ok { color: #4ade80; }
+
+      .stage {
+        position: relative;
+        overflow: hidden;
+        background: radial-gradient(circle at 50% 40%, #1e293b 0%, #0f172a 100%);
+      }
+
+      x-svelte-display {
+        --xs-accent: #38bdf8;
+        --xs-window-radius: 6px;
+      }
+
+      #window-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app-layout">
+      <header>
+        <strong>Host SaaS Portal — Embedded X11 Display</strong>
+        <!-- Typing here stays in the host app because x-svelte-display scopes keyboard capture to focus -->
+        <input id="host-search" type="text" placeholder="Host app search (keyboard stays local)" />
+        <span id="status" class="status">Connecting...</span>
+      </header>
+
+      <aside>
+        <h3>Launch Apps</h3>
+        <button data-app="xcalc">🔢 Launch Calculator</button>
+        <button data-app="xclock">🕒 Launch Clock</button>
+        <button data-app="xterm">📟 Launch Terminal</button>
+        <button id="btn-kill" class="danger">🛑 Terminate All</button>
+
+        <h3>Active Windows</h3>
+        <div id="window-list">
+          <span class="status">No open windows</span>
+        </div>
+      </aside>
+
+      <main class="stage">
+        <!--
+          Headless X11 canvas host: no dock, no taskbar, no drawers.
+          Sizes automatically to its parent container via ResizeObserver.
+        -->
+        <x-svelte-display id="display"></x-svelte-display>
+      </main>
+    </div>
+
+    <script type="module">
+      import '/x-svelte-elements.js';
+
+      const display = document.getElementById('display');
+      const statusEl = document.getElementById('status');
+      const windowListEl = document.getElementById('window-list');
+
+      display.addEventListener('x11-connect', () => {
+        statusEl.textContent = 'Connected';
+        statusEl.className = 'status ok';
+      });
+
+      display.addEventListener('x11-disconnect', () => {
+        statusEl.textContent = 'Disconnected';
+        statusEl.className = 'status';
+      });
+
+      display.addEventListener('x11-windows', (e) => {
+        const windows = e.detail.windows;
+        windowListEl.replaceChildren();
+        if (windows.length === 0) {
+          const empty = document.createElement('span');
+          empty.className = 'status';
+          empty.textContent = 'No open windows';
+          windowListEl.appendChild(empty);
+          return;
+        }
+        for (const win of windows) {
+          const btn = document.createElement('button');
+          btn.textContent = `${win.active ? '● ' : ''}${win.title}`;
+          btn.addEventListener('click', () => display.focusWindow(win.id));
+          windowListEl.appendChild(btn);
+        }
+      });
+
+      for (const btn of document.querySelectorAll('[data-app]')) {
+        btn.addEventListener('click', () => display.launch(btn.dataset.app));
+      }
+      document.getElementById('btn-kill').addEventListener('click', () => display.killAll());
+    </script>
+  </body>
+</html>

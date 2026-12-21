@@ -145,8 +145,11 @@ export const defaultWMConfig: WMConfig = {
   ],
 };
 
-export async function loadWMConfig(): Promise<WMConfig> {
-  const candidates = ['/config.json', '/wm-config.json'];
+export async function loadWMConfig(configUrl?: string, apiBase = ''): Promise<WMConfig> {
+  const base = apiBase.replace(/\/+$/, '');
+  const candidates = configUrl
+    ? [configUrl]
+    : [`${base}/config.json`, `${base}/wm-config.json`];
   for (const url of candidates) {
     try {
       const res = await fetch(url);

@@ -25,8 +25,14 @@ self.addEventListener('fetch', (event) => {
   // Never intercept WebSocket upgrades or live backend API calls
   if (url.pathname.startsWith('/ws') || url.pathname.startsWith('/api/')) return;
 
-  // Network-first for HTML navigations and config.json so server updates take effect immediately
-  if (req.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/config.json') {
+  // Network-first for HTML navigations, config.json, and unhashed web component bundle
+  if (
+    req.mode === 'navigate' ||
+    url.pathname === '/' ||
+    url.pathname === '/index.html' ||
+    url.pathname === '/config.json' ||
+    url.pathname === '/x-svelte-elements.js'
+  ) {
     event.respondWith(
       fetch(req)
         .then((res) => {

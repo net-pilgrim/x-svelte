@@ -1643,6 +1643,9 @@ interface ExtRuntimeState {
   fences: Map<number, boolean>;
 }
 const extStates = new WeakMap<object, ExtRuntimeState>();
+export function resetExtensionState(server: object) {
+  extStates.delete(server);
+}
 function getExtState(server: object): ExtRuntimeState {
   let s = extStates.get(server);
   if (!s) {

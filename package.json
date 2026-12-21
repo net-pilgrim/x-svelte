@@ -6,7 +6,8 @@
   "scripts": {
     "test": "npx tsx test/protocol.test.ts && node test/playwright_e2e.test.mjs",
     "test:unit": "npx tsx test/protocol.test.ts",
-    "test:playwright": "node test/playwright_e2e.test.mjs"
+    "test:playwright": "node test/playwright_e2e.test.mjs",
+    "test:wc": "node test/web_components.test.mjs"
   },
   "devDependencies": {
     "playwright": "^1.65.1"

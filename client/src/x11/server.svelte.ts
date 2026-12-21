@@ -4,6 +4,8 @@ import {
   OpcodeRegistry,
   exportRenderState,
   importRenderState,
+  resetGLXState,
+  resetExtensionState,
   type IX11ServerContext,
   type X11RequestContext,
   type SerializedRenderState,
@@ -208,8 +210,19 @@ export class X11Server implements IX11ServerContext {
   private _checkpointTimer: ReturnType<typeof setInterval> | null = null;
   private _lastCheckpointAt = 0;
   private _ackTimer: ReturnType<typeof setTimeout> | null = null;
+  private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private _lifecycleBound = false;
+  private _manualDisconnect = false;
+  private _destroyed = false;
   private stateDirty = false;
+  public apiBase = '';
+  public wsUrl = '';
+  public autoPrint = true;
+  private _activeWsUrl = '';
+  private _onPageHide = () => this.flushSession();
+  private _onVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') this.flushSession();
+  };
 
   public notifyGeomChange() {
     this.geomSeq++;
@@ -565,25 +578,109 @@ export class X11Server implements IX11ServerContext {
     this.colormaps.set(this.defaultColormapId, cm);
   }
 
-  public connect(wsUrl?: string) {
-    this.sessionSuperseded = false;
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-      return;
+  private resolveWsUrl(wsUrl?: string): string {
+    const explicit = wsUrl || this.wsUrl;
+    if (explicit) {
+      if (explicit.startsWith('ws://') || explicit.startsWith('wss://')) return explicit;
+      if (typeof window !== 'undefined') {
+        const u = new URL(explicit, window.location.href);
+        u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+        return u.toString();
+      }
+      return explicit;
     }
-
+    if (this.apiBase && typeof window !== 'undefined') {
+      const base = this.apiBase.replace(/\/+$/, '');
+      const u = new URL(`${base}/ws`, window.location.href);
+      u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+      return u.toString();
+    }
     const proto = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = (typeof window !== 'undefined' && window.location.hostname) || 'localhost';
     const rawPort = typeof window !== 'undefined' ? window.location.port : '6080';
     const port = rawPort === '5173' ? '6080' : rawPort;
     const portPart = port ? `:${port}` : '';
-    const baseUrl = wsUrl || `${proto}//${host}${portPart}/ws`;
+    return `${proto}//${host}${portPart}/ws`;
+  }
+
+  public resetState() {
+    if (this._ackTimer) {
+      clearTimeout(this._ackTimer);
+      this._ackTimer = null;
+    }
+    this.windows = new Map();
+    this.pixmaps.clear();
+    this.graphicsContexts.clear();
+    this.colormaps.clear();
+    this.fonts.clear();
+    this.clients.clear();
+    this.selections.clear();
+    this.xiRawMotionClients.clear();
+    this.xkbEventClients.clear();
+    this.randrEventMasks.clear();
+    this.clipboardIncr.clear();
+    this.pressedKeycodes.clear();
+    this.atoms = new AtomTable();
+    this.activeWindowId = null;
+    this.inputFocusWindowId = null;
+    this.lastHoverWindowId = null;
+    this.pointerGrab = null;
+    this.keyboardGrab = null;
+    this.pendingPrintJobs = [];
+    this.sessionSuperseded = false;
+    this.nextZIndex = 10;
+    this.walSeq = 0n;
+    this.lastAckedWalSeq = 0n;
+    this.lastCheckpointedWalSeq = 0n;
+    this.restoreLastAckedWalSeq = 0n;
+    this.suppressOutbound = false;
+    this.isRestoring = false;
+    this.isProcessingFrames = false;
+    this.pendingWsFrames = [];
+    this.stateDirty = false;
+    this._rxWindow = 0;
+    this._txWindow = 0;
+    this._rxTotal = 0;
+    this._txTotal = 0;
+    this.bandwidth = { rxBps: 0, txBps: 0, rxTotal: 0, txTotal: 0 };
+    importRenderState(this, null);
+    resetGLXState(this);
+    resetExtensionState(this);
+    this.initRootWindow();
+    this.initDefaultColormap();
+    this.notifyGeomChange();
+  }
+
+  public connect(wsUrl?: string) {
+    if (this._destroyed) return;
+    this._manualDisconnect = false;
+    this.sessionSuperseded = false;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+
+    const baseUrl = this.resolveWsUrl(wsUrl);
     const url = baseUrl.includes('compress=')
       ? baseUrl
       : `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}compress=zstd`;
 
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      if (this._activeWsUrl === url) {
+        return;
+      }
+      // Switching to a different host URL: checkpoint old session, tear down, and reset local X11 state
+      this.flushSession();
+      this.disconnect();
+      this._manualDisconnect = false;
+      this.resetState();
+    }
+
+    this._activeWsUrl = url;
     this.addLog(`Connecting to bridge WebSocket: ${url}`, 'info');
 
-    this.ws = new WebSocket(url);
+    const socket = new WebSocket(url);
+    this.ws = socket;
     this.ws.binaryType = 'arraybuffer';
 
     if (typeof window !== 'undefined' && !this._bwTimer) {
@@ -607,13 +704,12 @@ export class X11Server implements IX11ServerContext {
 
     if (typeof window !== 'undefined' && !this._lifecycleBound) {
       this._lifecycleBound = true;
-      window.addEventListener('pagehide', () => this.flushSession());
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') this.flushSession();
-      });
+      window.addEventListener('pagehide', this._onPageHide);
+      document.addEventListener('visibilitychange', this._onVisibilityChange);
     }
 
-    this.ws.onopen = () => {
+    socket.onopen = () => {
+      if (this.ws !== socket) return;
       this.connected = true;
       this.walSeq = 0n;
       this.lastAckedWalSeq = 0n;
@@ -626,22 +722,31 @@ export class X11Server implements IX11ServerContext {
       this.addLog('Connected to X11 WebSocket bridge!', 'info');
     };
 
-    this.ws.onclose = (event) => {
+    socket.onclose = (event) => {
+      if (this.ws !== socket) return;
       this.connected = false;
+      if (this._manualDisconnect || this._destroyed) {
+        return;
+      }
       if (event.code === 4001 || event.code === 4003 || event.code === 1008) {
         this.sessionSuperseded = true;
         this.addLog(`Session closed (${event.code}: ${event.reason || 'superseded by another tab'}). Reconnect paused.`, 'warn');
         return;
       }
       this.addLog('Disconnected from X11 bridge. Reconnecting in 3s...', 'warn');
-      setTimeout(() => this.connect(wsUrl), 3000);
+      this._reconnectTimer = setTimeout(() => {
+        this._reconnectTimer = null;
+        this.connect(wsUrl);
+      }, 3000);
     };
 
-    this.ws.onerror = (err) => {
+    socket.onerror = (err) => {
+      if (this.ws !== socket) return;
       this.addLog(`WebSocket error: ${err}`, 'error');
     };
 
-    this.ws.onmessage = async (event) => {
+    socket.onmessage = async (event) => {
+      if (this.ws !== socket) return;
       let data: Uint8Array;
       if (event.data instanceof ArrayBuffer) {
         data = new Uint8Array(event.data);
@@ -781,9 +886,16 @@ export class X11Server implements IX11ServerContext {
             bytes: number;
           };
           if (job && job.id && job.url) {
-            this.pendingPrintJobs = [job, ...this.pendingPrintJobs.filter((j) => j.id !== job.id)].slice(0, 5);
-            this.addLog(`Print job ready: ${job.title} (${job.bytes} bytes)`, 'info');
-            void this.triggerBrowserPrint(job);
+            const base = this.apiBase.replace(/\/+$/, '');
+            const resolvedJob = {
+              ...job,
+              url: base && job.url.startsWith('/') ? `${base}${job.url}` : job.url,
+            };
+            this.pendingPrintJobs = [resolvedJob, ...this.pendingPrintJobs.filter((j) => j.id !== resolvedJob.id)].slice(0, 5);
+            this.addLog(`Print job ready: ${resolvedJob.title} (${resolvedJob.bytes} bytes)`, 'info');
+            if (this.autoPrint) {
+              void this.triggerBrowserPrint(resolvedJob);
+            }
           }
         } catch (err) {
           this.addLog(`Invalid print job payload: ${err}`, 'warn');
@@ -802,6 +914,53 @@ export class X11Server implements IX11ServerContext {
           'info'
         );
         return;
+    }
+  }
+
+  public disconnect() {
+    this._manualDisconnect = true;
+    this._activeWsUrl = '';
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+    if (this.ws) {
+      const ws = this.ws;
+      this.ws = null;
+      try {
+        ws.close();
+      } catch {}
+    }
+    this.connected = false;
+  }
+
+  public destroy() {
+    this._destroyed = true;
+    this.disconnect();
+    if (this._bwTimer) {
+      clearInterval(this._bwTimer);
+      this._bwTimer = null;
+    }
+    if (this._checkpointTimer) {
+      clearInterval(this._checkpointTimer);
+      this._checkpointTimer = null;
+    }
+    if (this._ackTimer) {
+      clearTimeout(this._ackTimer);
+      this._ackTimer = null;
+    }
+    if (this._logFlushTimer) {
+      clearTimeout(this._logFlushTimer);
+      this._logFlushTimer = null;
+    }
+    if (this._rawMotionTimer) {
+      clearTimeout(this._rawMotionTimer);
+      this._rawMotionTimer = null;
+    }
+    if (typeof window !== 'undefined' && this._lifecycleBound) {
+      this._lifecycleBound = false;
+      window.removeEventListener('pagehide', this._onPageHide);
+      document.removeEventListener('visibilitychange', this._onVisibilityChange);
     }
   }
 

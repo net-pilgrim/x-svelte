@@ -33,6 +33,7 @@ X-Svelte turns any modern web browser into a full-featured X11 display server ca
 - **Desktop Right-Click Root Menu & Taskbar**: Context menu for quick app launching, running-state indicators, sanity suite execution, and process termination; bottom taskbar with active window buttons (honoring `_NET_WM_STATE_SKIP_TASKBAR`), keyboard/IME controls, live bandwidth, client/window counts, and clock.
 - **Categorized Application Drawer & Sanity Suite**: Launch 25+ pre-configured Linux, Tcl/Tk, OpenGL, and Wine apps, run custom allowlisted commands, launch the 5-app Sanity Suite (`xlogo`, `xclock`, `xeyes`, `xcalc`, `xterm`), or terminate all running apps at once.
 - **JSON-Driven Customization (`config.json`)**: Declaratively configure pinned dock icons, context menus, categorized app catalogs, and whether to display the initial welcome popup (`"enabled": false`).
+- **Embeddable Web Components & White-Labeling**: Ships native `<x-svelte-display>` (headless embeddable display) and `<x-svelte-shell>` (customizable white-label desktop) custom elements in `/x-svelte-elements.js`, themed with CSS custom properties and slots. See [docs/WEB_COMPONENTS.md](docs/WEB_COMPONENTS.md).
 - **Progressive Web App (PWA)**: Includes `manifest.webmanifest` and a Service Worker (`sw.js`) so X-Svelte can be installed as a standalone desktop/mobile web app with cached static assets and network-first HTML/config loading.
 
 ### ⌨️ Input, International Keyboards, IME & Smooth Scrolling
@@ -446,6 +447,22 @@ docker run -p 127.0.0.1:6080:6080 -p 127.0.0.1:6010:6010 -p 127.0.0.1:6631:6631 
 
 ---
 
+## 🧩 Web Components & White-Label Embedding
+
+`npm run build` outputs a self-contained Web Components bundle at `client/dist/x-svelte-elements.js` (served at `/x-svelte-elements.js`) registering two Shadow DOM custom elements:
+
+- **`<x-svelte-display>`** — Headless embeddable X11 display host for integrating Linux/Wine apps inside your own React, Vue, Angular, or plain HTML app.
+- **`<x-svelte-shell>`** — Customizable desktop shell wrapping `<x-svelte-display>`, themed with CSS variables (`--xs-accent`, `--xs-bg`, `--xs-dock-bg`, ...), replaceable chrome slots (`header`, `dock`, `sidebar`, `taskbar`, `empty-state`), and `config-url` / `config`.
+
+```html
+<script type="module" src="/x-svelte-elements.js"></script>
+<x-svelte-shell brand-title="Acme Apps" config-url="/acme-config.json"></x-svelte-shell>
+```
+
+See [docs/WEB_COMPONENTS.md](docs/WEB_COMPONENTS.md) for the full attribute/event/method/CSS API and runnable demos in [examples/whitelabel-shell.html](examples/whitelabel-shell.html) and [examples/embedded-display.html](examples/embedded-display.html).
+
+---
+
 ## 📁 Repository Structure
 
 ```
@@ -459,8 +476,13 @@ x-svelte/
 │   └── src/
 │       ├── config/wm-config.ts     # WM configuration loader & bundled defaults
 │       ├── components/
-│       │   ├── Desktop.svelte      # Workspace, dock, taskbar, files, clipboard, print & logs
+│       │   ├── Desktop.svelte      # Workspace chrome: dock, taskbar, files, clipboard, print & logs
+│       │   ├── Display.svelte      # Reusable X11 display engine (ResizeObserver, focus-scoped input)
 │       │   └── Window.svelte       # Rootless frosted-glass window frame, drag & 8-way resize
+│       ├── elements/
+│       │   ├── XDisplay.ce.svelte  # <x-svelte-display> native Web Component
+│       │   ├── XShell.ce.svelte    # <x-svelte-shell> white-labelable Web Component
+│       │   └── index.ts            # Elements library entry -> dist/x-svelte-elements.js
 │       └── x11/
 │           ├── server.svelte.ts    # Core X11 state machine, WAL/checkpointing, zstd, input, clipboard
 │           ├── buffer.ts           # Endian-aware BinaryReader & BinaryWriter
@@ -491,7 +513,12 @@ x-svelte/
 │       ├── ipp.go                  # Built-in RFC 8010/8011 Virtual IPP PDF printer (port 6631)
 │       └── main_test.go            # Comprehensive Go bridge test suite
 ├── docs/
-│   └── MULTI_TENANT_ARCHITECTURE.md # Per-user Kubernetes multi-tenancy design guide
+│   ├── MULTI_TENANT_ARCHITECTURE.md # Per-user Kubernetes multi-tenancy design guide
+│   └── WEB_COMPONENTS.md           # <x-svelte-display> & <x-svelte-shell> API & theming guide
+├── examples/
+│   ├── custom-chrome-shell.html    # <x-svelte-shell> with custom slotted header, dock, sidebar & taskbar
+│   ├── embedded-display.html       # Headless <x-svelte-display> inside a host dashboard
+│   └── whitelabel-shell.html       # White-labeled <x-svelte-shell> with custom theme & slots
 ├── k8s/
 │   ├── deployment.yaml             # Hardened Kubernetes Deployment & Service
 │   └── pod.yaml                    # Standalone Kubernetes Pod manifest

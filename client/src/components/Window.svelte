@@ -1,14 +1,16 @@
 <script lang="ts">
   import type { X11Window } from '../x11/types';
-  import { serverState } from '../x11/server.svelte';
+  import { serverState, type X11Server } from '../x11/server.svelte';
   import { pixelToHex } from '../x11/render';
   import { TITLEBAR_HEIGHT } from '../x11/constants';
 
   interface Props {
     win: X11Window;
+    server?: X11Server;
+    onFocusIme?: () => void;
   }
 
-  let { win }: Props = $props();
+  let { win, server = serverState, onFocusIme }: Props = $props();
 
   let canvasContainer = $state<HTMLDivElement | null>(null);
   let isDragging = $state(false);
@@ -25,7 +27,7 @@
   let winHeight = $state(100);
 
   $effect.pre(() => {
-    const _ = serverState.geomSeq;
+    const _ = server.geomSeq;
     if (!isDragging) {
       posX = win.x;
       posY = (!win.overrideRedirect && win.y < TITLEBAR_HEIGHT) ? TITLEBAR_HEIGHT : win.y;
@@ -33,21 +35,21 @@
   });
 
   $effect.pre(() => {
-    const _ = serverState.geomSeq;
+    const _ = server.geomSeq;
     if (!isResizing) {
       winWidth = win.width;
       winHeight = win.height;
     }
   });
 
-  let isActive = $derived(serverState.activeWindowId === win.id);
+  let isActive = $derived(server.activeWindowId === win.id);
   let winTitle = $derived.by(() => {
-    void serverState.windows;
+    void server.windows;
     return win.title;
   });
 
   $effect(() => {
-    const _ = serverState.geomSeq;
+    const _ = server.geomSeq;
     if (canvasContainer && win.canvas) {
       if (!canvasContainer.contains(win.canvas)) {
         canvasContainer.replaceChildren(win.canvas);
@@ -68,7 +70,7 @@
     if ((e.target as HTMLElement).closest('.btn-ctrl')) return;
     if (e.button !== 0) return; // Only primary button
     (document.activeElement as HTMLElement)?.blur?.();
-    serverState.focusWindow(win.id);
+    server.focusWindow(win.id);
     if (win.maximized) return;
 
     isDragging = true;
@@ -101,32 +103,32 @@
       }
       win.x = posX;
       win.y = posY;
-      serverState.moveWindow(win.id, posX, posY);
+      server.moveWindow(win.id, posX, posY);
     }
   }
 
   function toggleMaximize() {
-    serverState.focusWindow(win.id);
+    server.focusWindow(win.id);
     if (win.maximized) {
       if (win.prevBounds) {
         posX = win.prevBounds.x;
         posY = win.prevBounds.y;
         winWidth = win.prevBounds.width;
         winHeight = win.prevBounds.height;
-        serverState.resizeWindow(win.id, win.prevBounds.width, win.prevBounds.height, win.prevBounds.x, win.prevBounds.y);
+        server.resizeWindow(win.id, win.prevBounds.width, win.prevBounds.height, win.prevBounds.x, win.prevBounds.y);
       }
       win.maximized = false;
     } else {
       win.prevBounds = { x: posX, y: posY, width: winWidth, height: winHeight };
-      const wsW = Math.round(serverState.workspaceRect?.width ?? Math.max(200, window.innerWidth - 58));
-      const wsH = Math.round(serverState.workspaceRect?.height ?? Math.max(150, window.innerHeight - 26));
+      const wsW = Math.round(server.workspaceRect?.width ?? Math.max(200, window.innerWidth - 58));
+      const wsH = Math.round(server.workspaceRect?.height ?? Math.max(150, window.innerHeight - 26));
       posX = 0;
       posY = TITLEBAR_HEIGHT;
       const targetW = Math.max(200, wsW);
       const targetH = Math.max(120, wsH - TITLEBAR_HEIGHT);
       winWidth = targetW;
       winHeight = targetH;
-      serverState.resizeWindow(win.id, targetW, targetH, posX, posY);
+      server.resizeWindow(win.id, targetW, targetH, posX, posY);
       win.maximized = true;
     }
   }
@@ -138,7 +140,7 @@
   function handleResizePointerDown(e: PointerEvent, dir: string) {
     e.stopPropagation();
     if (e.button !== 0) return;
-    serverState.focusWindow(win.id);
+    server.focusWindow(win.id);
     if (win.maximized) return;
 
     isResizing = true;
@@ -200,7 +202,7 @@
         } catch {}
         capturedElement = null;
       }
-      serverState.resizeWindow(win.id, winWidth, winHeight, posX, posY);
+      server.resizeWindow(win.id, winWidth, winHeight, posX, posY);
     }
   }
 </script>
@@ -246,7 +248,7 @@
   onpointerdown={(e) => {
     (document.activeElement as HTMLElement)?.blur?.();
     if (!(e.target as HTMLElement)?.closest?.('.x11-viewport')) {
-      serverState.focusWindow(win.id);
+      server.focusWindow(win.id);
     }
   }}
   oncontextmenu={(e) => e.preventDefault()}
@@ -274,7 +276,7 @@
         </button>
         <button
           class="btn-ctrl btn-close"
-          onclick={() => serverState.sendDeleteWindow(win.id)}
+          onclick={() => server.sendDeleteWindow(win.id)}
           title="Close Window"
           aria-label="Close"
         >
@@ -289,19 +291,23 @@
     class="x11-viewport"
     class:borderless={win.overrideRedirect}
     style:background={win.overrideRedirect || win.shaped ? 'transparent' : (win.backgroundPixel !== undefined ? pixelToHex(win.backgroundPixel) : '#000000')}
-    onpointermove={(e) => serverState.handlePointerMotion(win.id, e)}
+    onpointermove={(e) => server.handlePointerMotion(win.id, e)}
     onpointerdown={(e) => {
       if (e.pointerType !== 'touch') {
-        const ime = document.querySelector<HTMLTextAreaElement>('.x11-dummy-input');
-        if (ime) ime.focus({ preventScroll: true });
-        else (document.activeElement as HTMLElement)?.blur?.();
+        if (onFocusIme) {
+          onFocusIme();
+        } else {
+          const ime = document.querySelector<HTMLTextAreaElement>('.x11-dummy-input');
+          if (ime) ime.focus({ preventScroll: true });
+          else (document.activeElement as HTMLElement)?.blur?.();
+        }
       } else {
         (document.activeElement as HTMLElement)?.blur?.();
       }
-      serverState.handleButtonEvent(win.id, e, true);
+      server.handleButtonEvent(win.id, e, true);
     }}
-    onpointerup={(e) => serverState.handleButtonEvent(win.id, e, false)}
-    onwheel={(e) => serverState.handleWheelEvent(win.id, e)}
+    onpointerup={(e) => server.handleButtonEvent(win.id, e, false)}
+    onwheel={(e) => server.handleWheelEvent(win.id, e)}
     oncontextmenu={(e) => e.preventDefault()}
     role="presentation"
   >
@@ -329,10 +335,10 @@
     position: absolute;
     display: flex;
     flex-direction: column;
-    background: rgba(24, 24, 37, 0.85);
+    background: var(--xs-window-bg, rgba(24, 24, 37, 0.85));
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
-    border-radius: 8px;
+    border-radius: var(--xs-window-radius, 8px);
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.1);
     overflow: hidden;
     user-select: none;
@@ -360,12 +366,12 @@
   }
 
   .x11-window.active {
-    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.7), 0 0 0 1px #89b4fa, 0 0 15px rgba(137, 180, 250, 0.25);
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.7), 0 0 0 1px var(--xs-accent, #89b4fa), 0 0 15px rgba(137, 180, 250, 0.25);
   }
 
   .x11-window.dragging {
     opacity: 0.95;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.8), 0 0 0 1px #89b4fa, 0 0 20px rgba(137, 180, 250, 0.35);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.8), 0 0 0 1px var(--xs-accent, #89b4fa), 0 0 20px rgba(137, 180, 250, 0.35);
   }
 
   .x11-window.minimized {
@@ -374,7 +380,7 @@
 
   .x11-titlebar {
     height: var(--wm-titlebar-height, 34px);
-    background: rgba(30, 30, 46, 0.75);
+    background: var(--xs-titlebar-bg, rgba(30, 30, 46, 0.75));
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     display: flex;
@@ -392,7 +398,7 @@
   }
 
   .x11-window.active .x11-titlebar {
-    background: rgba(49, 50, 68, 0.85);
+    background: var(--xs-titlebar-active-bg, rgba(49, 50, 68, 0.85));
   }
 
   .title-left {
@@ -400,13 +406,13 @@
     align-items: center;
     gap: 8px;
     overflow: hidden;
-    color: #cdd6f4;
+    color: var(--xs-text, #cdd6f4);
     font-size: 13px;
     font-weight: 500;
   }
 
   .x11-icon {
-    color: #89b4fa;
+    color: var(--xs-accent, #89b4fa);
     font-size: 14px;
   }
 
@@ -444,7 +450,7 @@
   }
 
   .btn-close:hover {
-    background: #f38ba8;
+    background: var(--xs-danger, #f38ba8);
     color: #11111b;
   }
 
