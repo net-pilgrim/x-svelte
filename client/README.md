@@ -1,47 +1,44 @@
-# Svelte + TS + Vite
+# X-Svelte Client (In-Browser X11 Display Server & Web Components)
 
-This template should help get you started developing with Svelte and TypeScript in Vite.
+This package contains the **Svelte 5 + TypeScript** browser runtime for X-Svelte, built with Vite into two outputs under `client/dist/`:
 
-## Recommended IDE Setup
+1. **Standalone PWA Desktop (`index.html`, `manifest.webmanifest`, `sw.js`)** — Full rootless X11 desktop environment with dock, taskbar, app drawer, file transfer, clipboard manager, print toasts, PulseAudio player, and protocol wire inspector.
+2. **Embeddable Web Components (`x-svelte-elements.js`)** — Self-contained ES module registering `<x-svelte-display>` and `<x-svelte-shell>` custom elements for white-labeling and embedding into React, Vue, Angular, or plain HTML portals.
 
-[VS Code](https://code.visualstudio.com/) + [Svelte](https://marketplace.visualstudio.com/items?itemName=svelte.svelte-vscode).
+---
 
-## Need an official Svelte framework?
+## Scripts
 
-Check out [SvelteKit](https://github.com/sveltejs/kit#readme), which is also powered by Vite. Deploy anywhere with its serverless-first approach and adapt to various platforms, with out of the box support for TypeScript, SCSS, and Less, and easily-added support for mdsvex, GraphQL, PostCSS, Tailwind CSS, and more.
+```bash
+npm install
 
-## Technical considerations
+# Start Vite dev server (proxies /ws and /api to x11-bridge)
+npm run dev
 
-**Why use this over SvelteKit?**
+# Build both the standalone PWA and dist/x-svelte-elements.js
+npm run build
 
-- It brings its own routing solution which might not be preferable for some users.
-- It is first and foremost a framework that just happens to use Vite under the hood, not a Vite app.
+# Build only the standalone PWA or only the Web Components bundle
+npm run build:app
+npm run build:elements
 
-This template contains as little as possible to get started with Vite + TypeScript + Svelte, while taking into account the developer experience with regards to HMR and intellisense. It demonstrates capabilities on par with the other `create-vite` templates and is a good starting point for beginners dipping their toes into a Vite + Svelte project.
-
-Should you later need the extended capabilities and extensibility provided by SvelteKit, the template has been structured similarly to SvelteKit so that it is easy to migrate.
-
-**Why `global.d.ts` instead of `compilerOptions.types` inside `jsconfig.json` or `tsconfig.json`?**
-
-Setting `compilerOptions.types` shuts out all other types not explicitly listed in the configuration. Using triple-slash references keeps the default TypeScript setting of accepting type information from the entire workspace, while also adding `svelte` and `vite/client` type information.
-
-**Why include `.vscode/extensions.json`?**
-
-Other templates indirectly recommend extensions via the README, but this file allows VS Code to prompt the user to install the recommended extension upon opening the project.
-
-**Why enable `allowJs` in the TS template?**
-
-While `allowJs: false` would indeed prevent the use of `.js` files in the project, it does not prevent the use of JavaScript syntax in `.svelte` files. In addition, it would force `checkJs: false`, bringing the worst of both worlds: not being able to guarantee the entire codebase is TypeScript, and also having worse typechecking for the existing JavaScript. In addition, there are valid use cases in which a mixed codebase may be relevant.
-
-**Why is HMR not preserving my local component state?**
-
-HMR state preservation comes with a number of gotchas! It has been disabled by default in both `svelte-hmr` and `@sveltejs/vite-plugin-svelte` due to its often surprising behavior. You can read the details [here](https://github.com/rixo/svelte-hmr#svelte-hmr).
-
-If you have state that's important to retain within a component, consider creating an external store which would not be replaced by HMR.
-
-```ts
-// store.ts
-// An extremely simple external store
-import { writable } from 'svelte/store'
-export default writable(0)
+# Run Svelte 5 & TypeScript type checks
+npm run check
 ```
+
+---
+
+## Key Directories
+
+- `src/x11/` — Core X11 R6/R7 display server state machine (`server.svelte.ts`), typed request decoders (`requests.ts`), modular opcode handlers (`handlers/`), Canvas 2D & RENDER rasterizer (`render.ts`), Indirect GLX → WebGL2 engine (`webgl_glx.ts`), `/ws/audio` AudioWorklet player & X11 Bell synth (`audio.ts`), and international keyboard/XKB maps (`keysyms.ts`).
+- `src/components/` — Reusable Svelte 5 UI (`Display.svelte`, `Desktop.svelte`, `Window.svelte`).
+- `src/elements/` — Custom element wrappers (`XDisplay.ce.svelte`, `XShell.ce.svelte`, `index.ts`) compiled via `vite.elements.config.ts`.
+- `src/config/wm-config.ts` & `public/config.json` — Declarative dock, context menu, welcome card, and categorized app catalog configuration.
+
+---
+
+## Further Reading
+
+- [Root README & Architecture](../README.md)
+- [Web Components & White-Label Embedding Guide](../docs/WEB_COMPONENTS.md)
+- [Platform Comparison (`VS.md`)](../VS.md)

@@ -7,9 +7,9 @@ This document outlines the architectural design, trade-offs, and implementation 
 ## 1. Problem Statement & Challenges
 
 X-Svelte is an **interactive, stateful GUI desktop session**:
-- Each session runs an independent X11 display server (`DISPLAY=:10`), a WebSocket multiplexer (`/ws`), child processes (`xterm`, `wine winemine`), and an in-memory window tree.
+- Each session runs an independent X11 display server (`DISPLAY=:10`), a WebSocket multiplexer (`/ws`), an optional dedicated real-time PulseAudio stream (`/ws/audio`), child processes (`xterm`, `wine winemine`, `onlyoffice-desktopeditors`), and an in-memory window tree.
 - Unlike stateless web applications, **User A cannot round-robin requests to User B's container**.
-- Connections require **sticky session routing** and **dynamic container lifecycle management** (create on login, resume on refresh, suspend/terminate when idle).
+- Connections require **sticky session routing** (for both `/ws`, `/ws/audio`, and `/api/*`) and **dynamic container lifecycle management** (create on login, resume on refresh, suspend/terminate when idle).
 
 ---
 
@@ -64,10 +64,11 @@ A lightweight Go or Node.js service exposing `/login` and dynamic routing:
    - Injects user-specific `config.json` via ConfigMap or volume mount.
 4. **Proxy Handoff**: Once the pod reaches `Ready` status (typically 1–2 seconds), directs the browser WebSocket and HTTP traffic to that pod.
 
-### B. Ingress & Dynamic Routing
+### B. Ingress, Dynamic Routing & Portal Integration
 - **Subdomain-based**: `https://<username>.desktop.example.com`
-- **Path-based**: `https://desktop.example.com/user/<username>/`
+- **Path-based**: `https://desktop.example.com/user/<username>/` (works cleanly with `<x-svelte-display api-base="/user/<username>">` or `<x-svelte-shell api-base="/user/<username>">`; see [WEB_COMPONENTS.md](WEB_COMPONENTS.md))
 - Implemented with **Traefik IngressRoute**, **Caddy dynamic upstream**, or **Envoy dynamic cluster configuration**.
+- Ensure the proxy forwards **both** `/ws` (X11 binary stream + `Sec-WebSocket-Protocol: x-svelte-sid.<hex>` subprotocol for cross-host session restore) and `/ws/audio` (real-time PCM audio) to the same user pod, and passes `X-Forwarded-Proto: https` so session cookies are marked `Secure`.
 
 ### C. Idle Timeout & Auto-Reclaim
 To avoid paying for idle containers when users close their browser tabs:
@@ -110,10 +111,18 @@ spec:
     runAsUser: 1000
     runAsGroup: 1000
     fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
   containers:
     - name: desktop
       image: ghcr.io/net-pilgrim/x-svelte:latest
       imagePullPolicy: IfNotPresent
+      securityContext:
+        allowPrivilegeEscalation: false
+        privileged: false
+        capabilities:
+          drop:
+            - ALL
       ports:
         - containerPort: 6080
           name: http-ws
@@ -130,6 +139,8 @@ spec:
         - name: user-config
           mountPath: /app/client/dist/config.json
           subPath: config.json
+        - name: dshm
+          mountPath: /dev/shm
   volumes:
     - name: user-home
       persistentVolumeClaim:
@@ -137,7 +148,13 @@ spec:
     - name: user-config
       configMap:
         name: config-alice
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 512Mi
 ```
+
+> **Note on `/dev/shm`:** Mounting a `512Mi` memory-backed `/dev/shm` volume is recommended when running Chromium/CEF/Qt workloads such as ONLYOFFICE Desktop Editors inside Kubernetes pods.
 
 ---
 
@@ -147,6 +164,6 @@ spec:
 | :--- | :--- | :--- |
 | **Phase 1** | **Idle Detection Hook** | Add idle timer in `server/go/main.go` that emits an exit/callback when `browserConns == 0` for `N` minutes. |
 | **Phase 2** | **Session Spawner CLI / API** | Write a lightweight Go/Node gateway using `client-go` to spawn/delete per-user pods and PVCs. |
-| **Phase 3** | **Ingress & Proxy Integration** | Configure Traefik / Nginx reverse proxy with dynamic WebSocket forwarding to the per-user pod. |
+| **Phase 3** | **Ingress & Proxy Integration** | Configure Traefik / Nginx reverse proxy with dynamic WebSocket forwarding (`/ws` & `/ws/audio`) to the per-user pod. |
 | **Phase 4** | **Warm Pool with KEDA (Optional)** | Configure a standby pool of warm pods to achieve sub-second session startup times for new users. |
 | **Phase 5** | **User Quotas & Resource Governance** | Apply Kubernetes ResourceQuotas and LimitRanges per user namespace. |

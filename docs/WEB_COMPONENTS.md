@@ -90,7 +90,7 @@ All events bubble and cross Shadow DOM (`bubbles: true, composed: true`):
 
 ## `<x-svelte-shell>` Reference
 
-`<x-svelte-shell>` wraps `<x-svelte-display>` and supports all of its attributes (`ws-url`, `api-base`, `auto-connect`, `capture-global-keys`, `auto-print`), events (`x11-connect`, `x11-disconnect`, `x11-windows`, `x11-print`, `x11-superseded`), and core methods (`connect`, `disconnect`, `launch`, `killAll`, `focusWindow`, `getWindows`, `getServer`), plus:
+`<x-svelte-shell>` wraps `<x-svelte-display>` and supports all of its attributes (`ws-url`, `api-base`, `auto-connect`, `capture-global-keys`, `auto-print`, `audio`), events (`x11-connect`, `x11-disconnect`, `x11-windows`, `x11-print`, `x11-superseded`), and core methods (`connect`, `disconnect`, `launch`, `killAll`, `focusWindow`, `getWindows`, `getSessionInfo`, `setAudioMuted`, `isAudioMuted`, `getServer`), plus:
 
 ### Additional Attributes & Properties
 
@@ -166,6 +166,87 @@ Exposed CSS shadow parts on `<x-svelte-shell>`: `::part(dock)`, `::part(workspac
 - **Same-origin deployment (recommended):** Serve your host portal and X-Svelte behind the same Ingress/reverse proxy (e.g. `https://portal.corp.internal/` and `https://portal.corp.internal/x11/` with `api-base="/x11"`). SSO/OIDC cookies and X-Svelte's `HttpOnly` session cookie (`x_svelte_sid`) flow automatically with zero CORS or token-passing glue.
 - **Per-host `sessionStorage` persistence (no rendered pixels):** Each host's lightweight session & process info (`sessionId`, `clientIds`, `launchedApps`, and mapped window metadata) is stored in `sessionStorage` keyed on the normalized `ws-url` (`x_svelte_session:<wsUrl>`). On WebSocket connect, `sessionId` is also sent via `Sec-WebSocket-Protocol: x-svelte-sid.<id>` so `x11-bridge` restores running X11 processes even across hostnames/ports without shared cookies. Window canvas PNGs are omitted from checkpoints — reconnected windows repaint live via X11 `Expose`. Use `listStoredHostSessions()` from `/x-svelte-elements.js` to inspect cached host sessions in a multi-host sidebar.
 - **Keyboard focus safety:** Keep `capture-global-keys="false"` (the default) when embedding `<x-svelte-display>` or `<x-svelte-shell>` inside a larger app so host inputs and shortcuts keep working. Only set `capture-global-keys="true"` when X-Svelte owns the full viewport.
+
+---
+
+## Integrating with React & Vue
+
+X-Svelte’s custom elements are designed around standard DOM primitives so they drop directly into **React**, **Vue**, **Angular**, or plain HTML apps without a framework-specific wrapper:
+
+- **Zero framework or bundler lock-in:** `/x-svelte-elements.js` is a single self-contained ES module—the host React or Vue app does not install Svelte or add Svelte bundler plugins.
+- **Zero host re-render overhead:** High-frequency X11 wire traffic, Canvas 2D draws, WebGL2 frames, and `/ws/audio` PCM streaming stay inside the element’s own `X11Server` instance. React/Vue only see coarse lifecycle events (`x11-connect`, `x11-windows`, `x11-print`), so 60 FPS rendering never triggers host reconciler churn.
+- **Style isolation + native theming:** Open Shadow DOM prevents host CSS frameworks (**Tailwind, MUI, Bootstrap, Ant Design, Vuetify**) from breaking X11 window frames or dock layout, while CSS custom properties (`--xs-*`) and `::part(...)` still let you theme from the host page.
+- **Host components work natively inside `<slot>`s:** Slotted chrome (`slot="header"`, `slot="dock"`, `slot="sidebar"`, `slot="taskbar"`, `slot="empty-state"`) remains in the **Light DOM**, keeping full access to React Context/Redux/Zustand, Vue Pinia/Router, and host styles while `<x-svelte-shell>` positions it in CSS Grid and resizes X11 RandR around it via `ResizeObserver`.
+- **Safe focus & clean lifecycle:** `capture-global-keys="false"` leaves host inputs and shortcuts untouched until focused, unmounting automatically tears down `/ws` and `/ws/audio`, and string-typed attributes + `{ bubbles: true, composed: true }` custom events work across React 18/19 and Vue 3.
+
+### Vue 3 Example
+
+Configure Vite’s Vue plugin so `<x-svelte-*>` tags are treated as native custom elements:
+
+```ts
+// vite.config.ts
+vue({
+  template: {
+    compilerOptions: {
+      isCustomElement: (tag) => tag.startsWith('x-svelte-'),
+    },
+  },
+})
+```
+
+```vue
+<script setup lang="ts">
+import { ref } from 'vue';
+import '/x-svelte-elements.js';
+
+const display = ref<any>(null);
+const windows = ref<any[]>([]);
+</script>
+
+<template>
+  <x-svelte-display
+    ref="display"
+    api-base="/x11"
+    capture-global-keys="false"
+    @x11-windows="windows = $event.detail.windows"
+  />
+  <button @click="display?.launch('onlyoffice')">Launch Office</button>
+</template>
+```
+
+### React Example (React 18 & 19)
+
+React 19 supports custom event listeners directly; for React 18 compatibility, bind custom events on a `ref` in `useEffect`:
+
+```tsx
+import { useEffect, useRef, useState } from 'react';
+import '/x-svelte-elements.js';
+
+export function RemoteAppPane() {
+  const ref = useRef<any>(null);
+  const [windows, setWindows] = useState<any[]>([]);
+
+  useEffect(() => {
+    const el = ref.current;
+    const onWindows = (e: Event) => {
+      setWindows((e as CustomEvent).detail.windows);
+    };
+    el?.addEventListener('x11-windows', onWindows);
+    return () => el?.removeEventListener('x11-windows', onWindows);
+  }, []);
+
+  return (
+    <x-svelte-shell ref={ref} api-base="/x11" brand-title="Acme Portal">
+      {/* Normal React component in Light DOM with full Context, Router & Tailwind access */}
+      <MyReactHeader
+        slot="header"
+        windows={windows}
+        onLaunch={(id: string) => ref.current?.launch(id)}
+      />
+    </x-svelte-shell>
+  );
+}
+```
 
 ---
 

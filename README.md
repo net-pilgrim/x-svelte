@@ -2,7 +2,9 @@
 
 An in-browser, network-transparent **X11 Release 6/7 Display Server** written in **TypeScript** and **Svelte 5**, powered by a high-performance multiplexing bridge daemon implemented in **Go**.
 
-X-Svelte turns any modern web browser into a full-featured X11 display server capable of running standard Linux graphical applications (`xterm`, `xeyes`, `xcalc`, `xgc`, `oneko`, Tcl/Tk `wish`), hardware-accelerated 3D OpenGL applications (`glxgears` via Indirect GLX → WebGL2), and native Windows GUI applications through **Wine 11** (`notepad.exe`, `winemine.exe`, `wordpad.exe`, `winecfg.exe`, `winefile.exe`, `regedit.exe`).
+X-Svelte turns any modern web browser into a full-featured X11 display server capable of running standard Linux graphical applications (`xterm`, `xeyes`, `xcalc`, `xgc`, `oneko`, Tcl/Tk `wish`), full native desktop suites (**ONLYOFFICE Desktop Editors**), hardware-accelerated 3D OpenGL applications (`glxgears` via Indirect GLX → WebGL2), and native Windows GUI applications through **Wine 11** (`notepad.exe`, `winemine.exe`, `wordpad.exe`, `winecfg.exe`, `winefile.exe`, `regedit.exe`)—all with **PulseAudio sound forwarding**, **virtual IPP PDF printing**, **bidirectional clipboard & file transfer**, and **embeddable white-label Web Components** (`<x-svelte-display>` / `<x-svelte-shell>`).
+
+> **Guides & Documentation:** [Platform Comparison (`VS.md`)](VS.md) · [Web Components & White-Label Embedding](docs/WEB_COMPONENTS.md) · [Multi-Tenant Kubernetes Architecture](docs/MULTI_TENANT_ARCHITECTURE.md) · [Client Package Guide](client/README.md)
 
 ---
 
@@ -24,8 +26,8 @@ X-Svelte turns any modern web browser into a full-featured X11 display server ca
 ### 🔄 Session Persistence, Checkpointing & Reload Recovery
 - **Survives Page Refreshes & Network Drops**: Disconnecting or refreshing the browser tab does **not** kill running X11 or Wine applications. The Go bridge preserves open X11 client sockets until you reconnect.
 - **Checkpointing + Write-Ahead Log (WAL)**: The browser periodically snapshots X11 server state (windows, pixmaps, canvases, resources) to the bridge (`MsgCheckpoint`). On reconnect, the bridge replays the latest checkpoint followed by any subsequent WAL frames (`MsgRestore` → `MsgWalFrame` → `MsgRestoreDone`) and re-exposes mapped windows.
-- **TCP Backpressure**: Caps the in-memory WAL at 32 MB and enforces a 2 MB in-flight unacknowledged frame window (`MsgAck`), applying TCP backpressure to fast X11 clients when a browser is slow or temporarily disconnected.
-- **Single-Owner Session Enforcement**: Uses a persistent `HttpOnly`, `SameSite=Lax` cookie (`x_svelte_sid`). Opening a second tab in the same browser cleanly supersedes the older tab (WebSocket close code `4001`, showing a **"Take Over Session"** banner), while other browsers are prevented from hijacking an active session (`4003`).
+- **TCP Backpressure**: Caps the in-memory WAL at 32 MB and enforces an 8 MB in-flight unacknowledged frame window (`MsgAck`), applying TCP backpressure to fast X11 clients when a browser is slow or temporarily disconnected.
+- **Single-Owner Session Enforcement & Cross-Host Restore**: Uses a persistent `HttpOnly`, `SameSite=Lax` cookie (`x_svelte_sid`) plus `Sec-WebSocket-Protocol: x-svelte-sid.<hex>` subprotocol restore (backed by per-host `sessionStorage` metadata) so reconnections and multi-host portal switches preserve running X11 processes even across hostnames/ports. Opening a second tab cleanly supersedes the older tab (WebSocket close code `4001`, showing a **"Take Over Session"** banner), while other browsers are prevented from hijacking an active session (`4003`).
 
 ### 🪟 Rootless Window Management & Desktop Environment
 - **1:1 Reactive Svelte 5 Window Compositor**: Every top-level X11 window maps to a reactive Svelte 5 component with frosted-glass (`backdrop-filter: blur`) titlebars, focus management, smooth dragging, 8-way edge/corner resizing, maximize/restore, minimize, and ICCCM `WM_DELETE_WINDOW` close handling.
@@ -63,9 +65,9 @@ X-Svelte turns any modern web browser into a full-featured X11 display server ca
 - **Dedicated Real-Time Transport (`/ws/audio`)**: Streams 20 ms silence-gated PCM frames over a separate WebSocket (isolated from the X11 WAL/backpressure channel) with non-blocking frame drops to prevent latency drift.
 - **Zero-Dependency `AudioWorklet` + X11 Bell**: Plays PCM via an inline `AudioWorklet` ring buffer with autoplay unlock on first user interaction, a taskbar mute toggle (`🔊`/`🔇`), and Web Audio X11/XKB Bell synthesis.
 
-### 🍷 Wine 11 Windows Application Support
-- Pre-initialized **Wine 11** (`wine-devel` 64-bit in `Dockerfile`; multiarch 32/64-bit in `Dockerfile.go`) runtime for instant, prompt-free startup.
-- Handles Wine's multi-threaded X11 client connections, per-client event masks, synthetic `ConfigureNotify` framing offsets (ICCCM §4.1.5), modal menu grabs, clipboard sync, shared `My Documents`, and CUPS/IPP printing.
+### 🍷 Wine 11 & ONLYOFFICE Desktop Support
+- Pre-initialized **Wine 11** (`wine-devel` 64-bit in `Dockerfile`; multiarch 32/64-bit in `Dockerfile.go`) runtime for instant, prompt-free startup of Windows Win32 apps—handling multi-threaded X11 client connections, per-client event masks, synthetic `ConfigureNotify` framing offsets (ICCCM §4.1.5), modal menu grabs, clipboard sync, shared `My Documents`, PulseAudio sound, and CUPS/IPP printing.
+- Pre-installed **ONLYOFFICE Desktop Editors** (native Linux Qt/CEF document, spreadsheet, presentation, and PDF suite) running directly over X-Svelte's X11 + RENDER + adaptive JPEG pipeline without an Xorg server.
 
 ### 🔒 Security Hardening
 - **Loopback Default Bind**: `x11-bridge` binds to `127.0.0.1` by default (override with `-bind` or `X_SVELTE_BIND`).
@@ -98,34 +100,40 @@ X-Svelte turns any modern web browser into a full-featured X11 display server ca
 ```mermaid
 flowchart TD
     subgraph Host["Remote Host or Container"]
-        App1["Linux X11 Apps<br/>(xterm, xeyes, xcalc, wish, glxgears)"]
+        App1["Linux X11 & Office Apps<br/>(xterm, xeyes, wish, glxgears, ONLYOFFICE)"]
         App2["Wine 11 Windows Apps<br/>(notepad, winemine, wordpad, winecfg)"]
 
         Socket["X11 Display Socket (:10)<br/>UNIX: /tmp/.X11-unix/X10<br/>TCP: 6010"]
+        Pulse["PulseAudio Pipe Sink<br/>/tmp/x-svelte-audio.pcm"]
         IPP["Virtual IPP Printer<br/>CUPS_SERVER=127.0.0.1:6631"]
         Files["Shared Files Dir<br/>~/files & Wine My Documents"]
 
         App1 -->|X11 Wire Packets| Socket
         App2 -->|Multi-threaded X11| Socket
+        App1 & App2 -->|Audio PCM| Pulse
         App1 & App2 -->|Print Jobs PDF/PS/Text| IPP
         App1 & App2 <-->|Read/Write| Files
 
         subgraph Bridge["x11-bridge (Go Daemon)"]
-            Mux["Socket Multiplexer & Hub<br/>Session Cookie, 32MB WAL, Backpressure"]
+            Mux["Socket Multiplexer & Hub<br/>Session Cookie/Subprotocol, 32MB WAL, Backpressure"]
             Proc["Stream Processor<br/>Adaptive JPEG PutImage + 60Hz GLX Pacing"]
             Comp["Zstd Frame Codec<br/>(or Deflate Fallback)"]
-            API["HTTP Server (:6080)<br/>Static UI/PWA, /api/launch, /api/files, /api/print"]
+            AudioHub["Audio Streamer (/ws/audio)<br/>20ms Silence-Gated PCM"]
+            API["HTTP Server (:6080)<br/>Static UI/PWA/WC, /api/launch, /api/files, /api/print"]
             IPPServer["IPP 1.1/2.0 Server<br/>Ghostscript PS→PDF"]
 
             Socket --> Proc --> Mux --> Comp
+            Pulse --> AudioHub
             IPP --> IPPServer --> Mux
             Files <--> API
         end
     end
 
-    subgraph Browser["Browser Engine (X-Svelte PWA)"]
+    subgraph Browser["Browser Engine (X-Svelte PWA & Web Components)"]
         WS["WebSocket Client (/ws?compress=zstd)<br/>Binary Framed Stream (Types 1–11)"]
+        AudioWS["Audio WebSocket (/ws/audio)<br/>AudioWorklet Ring Buffer + X11 Bell"]
         Comp <-->|Binary Frames + Zstd| WS
+        AudioHub -->|Binary PCM Frames| AudioWS
         API <-->|HTTPS/HTTP REST| UI
 
         subgraph Core["X11 Display Server Core (server.svelte.ts)"]
@@ -152,10 +160,11 @@ flowchart TD
 
         State --> Rendering
 
-        subgraph UI["Svelte 5 Desktop UI"]
-            Compositor["Desktop.svelte<br/>Dock, Taskbar, Files, Clipboard, Print Toasts, Logs"]
+        subgraph UI["Svelte 5 Desktop UI & Web Components"]
+            Compositor["Desktop.svelte / <x-svelte-shell><br/>Dock, Taskbar, Files, Clipboard, Print, Audio & Logs"]
+            DisplayComp["Display.svelte / <x-svelte-display><br/>Headless Embeddable X11 Host"]
             WindowComp["Window.svelte<br/>Frosted Glass Frame, Drag, 8-Way Resize"]
-            Compositor --> WindowComp
+            Compositor --> DisplayComp --> WindowComp
         end
 
         Rendering --> WindowComp
@@ -251,7 +260,7 @@ stateDiagram-v2
 
 ## ⚡ Quick Start with Docker
 
-Launch the complete stack (Go bridge daemon, Svelte 5 PWA desktop UI, X11 runtime, Mesa GLX utilities, Wine 11, Ghostscript, and virtual IPP PDF printer):
+Launch the complete stack (Go bridge daemon, Svelte 5 PWA & Web Components bundle, X11 runtime, Mesa GLX utilities, ONLYOFFICE Desktop Editors, Wine 11, PulseAudio sound forwarding, Ghostscript, and virtual IPP PDF printer):
 
 ```bash
 docker compose up --build
@@ -371,7 +380,7 @@ make test
 Run individual test suites:
 
 ```bash
-# Go bridge unit tests (WAL, session ownership, Zstd, adaptive JPEG, IPP, file security)
+# Go bridge unit tests (WAL, session ownership, Zstd, adaptive JPEG, IPP, audio, file security)
 cd server/go && go test -race ./...
 
 # Svelte 5 & TypeScript type checking
@@ -380,10 +389,11 @@ cd client && npm run check
 # X11 protocol unit tests
 npm run test:unit
 
-# End-to-end tests (Node bridge E2E, GLX test, and Playwright browser E2E)
+# End-to-end tests (Node bridge E2E, GLX test, Playwright browser E2E, and Web Components E2E)
 node test/e2e.test.mjs
 node test/glx.test.mjs
 npm run test:playwright
+npm run test:wc
 ```
 
 ---
@@ -468,7 +478,7 @@ docker run -p 127.0.0.1:6080:6080 -p 127.0.0.1:6010:6010 -p 127.0.0.1:6631:6631 
 <x-svelte-shell brand-title="Acme Apps" config-url="/acme-config.json"></x-svelte-shell>
 ```
 
-See [docs/WEB_COMPONENTS.md](docs/WEB_COMPONENTS.md) for the full attribute/event/method/CSS API and runnable demos in [examples/whitelabel-shell.html](examples/whitelabel-shell.html) and [examples/embedded-display.html](examples/embedded-display.html).
+See [docs/WEB_COMPONENTS.md](docs/WEB_COMPONENTS.md) for the full attribute/event/method/CSS API, **React & Vue integration examples** (Shadow DOM isolation, Light DOM slots preserving React Context/Vue Pinia, zero host re-render overhead), and runnable demos in [examples/whitelabel-shell.html](examples/whitelabel-shell.html) and [examples/embedded-display.html](examples/embedded-display.html).
 
 ---
 
@@ -497,6 +507,7 @@ x-svelte/
 │           ├── audio.ts            # Dedicated /ws/audio PCM AudioWorklet player & X11 Bell synth
 │           ├── buffer.ts           # Endian-aware BinaryReader & BinaryWriter
 │           ├── protocol.ts         # Opcodes, event codes, 32-byte & generic event serializers
+│           ├── requests.ts         # Typed polymorphic X11 request decoders
 │           ├── render.ts           # Canvas 2D rasterizer (Arcs, Polygons, Text, PutImage)
 │           ├── webgl_glx.ts        # WebGL2 fixed-function executor for Indirect GLX (OpenGL 1.x/2.1)
 │           ├── keysyms.ts          # 8 keyboard layouts, XKB modifiers & dynamic Unicode keycodes
@@ -520,6 +531,7 @@ x-svelte/
 │   └── go/                         # Go Multiplexing Bridge Daemon
 │       ├── main.go                 # X11 TCP/UNIX <-> WS hub, WAL/checkpoint, zstd, REST & file APIs
 │       ├── audio.go                # PulseAudio pipe-sink FIFO reader & silence-gated /ws/audio streamer
+│       ├── audio_test.go           # PulseAudio /ws/audio framing & silence-gate unit tests
 │       ├── putimage.go             # Adaptive JPEG PutImage encoder & GLX SwapBuffers detector
 │       ├── ipp.go                  # Built-in RFC 8010/8011 Virtual IPP PDF printer (port 6631)
 │       └── main_test.go            # Comprehensive Go bridge test suite
@@ -536,11 +548,12 @@ x-svelte/
 ├── scripts/
 │   ├── app-harness.sh              # CLI test harness for launching X11/Wine suites
 │   └── tk_demo.tcl                 # Interactive Tcl/Tk 8.6 studio demo
-├── test/                           # Protocol unit tests, GLX tests & Playwright E2E tests
-├── Dockerfile                      # Production multi-stage image (Wine 11, CUPS/GS, X11, Go, Svelte)
+├── test/                           # Protocol unit tests, GLX, Playwright E2E & Web Components tests
+├── Dockerfile                      # Production multi-stage image (Wine 11, ONLYOFFICE, PulseAudio, CUPS/GS, Go, Svelte)
 ├── Dockerfile.go                   # Alternative multiarch 32/64-bit Wine image
 ├── docker-compose.yml              # Local Docker Compose setup (ports 6080, 6010, 6631)
-├── entrypoint.sh                   # Container entrypoint (X11 socket, Wine prefix & My Documents link)
+├── entrypoint.sh                   # Container entrypoint (X11 socket, PulseAudio, Wine prefix & My Documents link)
+├── VS.md                           # Comparison vs. Xpra, Cameyo, AppStream 2.0, Guacamole & Kasm
 └── Makefile                        # Build, run, test & Docker targets
 ```
 
