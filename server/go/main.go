@@ -73,10 +73,13 @@ type Hub struct {
 	lastAckedWalSeq uint64
 	checkpointSeq   uint64
 	checkpointData  []byte
+	onReset         func()
 }
 
-var hub = newHub()
-var allowedOrigins []string
+type browserTarget struct {
+	conn    *websocket.Conn
+	useZstd bool
+}
 
 func newHub() *Hub {
 	h := &Hub{
@@ -85,6 +88,54 @@ func newHub() *Hub {
 	}
 	h.walCond = sync.NewCond(&h.mu)
 	return h
+}
+
+type BridgeConfig struct {
+	DisplayNum     int
+	IPPPort        int
+	StaticDir      string
+	FilesRoot      string
+	AllowedOrigins []string
+	AudioRate      int
+	AudioChannels  int
+}
+
+type BridgeApp struct {
+	cfg          BridgeConfig
+	hub          *Hub
+	audio        *AudioHub
+	printers     *printStore
+	wsUpgrader   websocket.Upgrader
+	zstdUpgrader websocket.Upgrader
+
+	launchedMu   sync.Mutex
+	launchedCmds []*exec.Cmd
+}
+
+func newBridgeApp(cfg BridgeConfig) *BridgeApp {
+	printers := newPrintStore()
+	h := newHub()
+	h.onReset = printers.clear
+
+	originCheck := func(r *http.Request) bool {
+		return checkOriginFor(r, cfg.AllowedOrigins)
+	}
+	return &BridgeApp{
+		cfg:          cfg,
+		hub:          h,
+		audio:        newAudioHub(cfg.AudioRate, cfg.AudioChannels, originCheck, h.allowsSession),
+		printers:     printers,
+		wsUpgrader:   websocket.Upgrader{CheckOrigin: originCheck, EnableCompression: true},
+		zstdUpgrader: websocket.Upgrader{CheckOrigin: originCheck, EnableCompression: false},
+	}
+}
+
+func (app *BridgeApp) checkOrigin(r *http.Request) bool {
+	return checkOriginFor(r, app.cfg.AllowedOrigins)
+}
+
+func (app *BridgeApp) checkSameOriginAPI(r *http.Request) bool {
+	return checkSameOriginAPIFor(r, app.cfg.AllowedOrigins)
 }
 
 func isLoopbackHost(host string) bool {
@@ -102,7 +153,7 @@ func isHTTPS(r *http.Request) bool {
 	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
-func checkOrigin(r *http.Request) bool {
+func checkOriginFor(r *http.Request, allowed []string) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		// Non-browser clients (CLI/tests) omit Origin; browsers always send it on WS upgrade.
@@ -112,8 +163,8 @@ func checkOrigin(r *http.Request) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	for _, allowed := range allowedOrigins {
-		if strings.EqualFold(origin, allowed) {
+	for _, a := range allowed {
+		if strings.EqualFold(origin, a) {
 			return true
 		}
 	}
@@ -126,9 +177,9 @@ func checkOrigin(r *http.Request) bool {
 	return false
 }
 
-func checkSameOriginAPI(r *http.Request) bool {
+func checkSameOriginAPIFor(r *http.Request, allowed []string) bool {
 	if r.Header.Get("Origin") != "" {
-		return checkOrigin(r)
+		return checkOriginFor(r, allowed)
 	}
 	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
 		return false
@@ -166,6 +217,15 @@ func readSessionProtocol(r *http.Request) (string, string) {
 	return "", ""
 }
 
+func resolveRequestSession(r *http.Request) (string, string) {
+	sessionID := readSessionCookie(r)
+	protoSID, selectedProto := readSessionProtocol(r)
+	if sessionID == "" {
+		sessionID = protoSID
+	}
+	return sessionID, selectedProto
+}
+
 func ensureSessionCookie(w http.ResponseWriter, r *http.Request) string {
 	if sid := readSessionCookie(r); sid != "" {
 		return sid
@@ -186,16 +246,6 @@ func ensureSessionCookie(w http.ResponseWriter, r *http.Request) string {
 		SameSite: http.SameSiteLaxMode,
 	})
 	return sid
-}
-
-var upgrader = websocket.Upgrader{
-	CheckOrigin:       checkOrigin,
-	EnableCompression: true,
-}
-
-var upgraderZstd = websocket.Upgrader{
-	CheckOrigin:       checkOrigin,
-	EnableCompression: false,
 }
 
 var zstdEncoder *zstd.Encoder
@@ -244,6 +294,21 @@ func writeWSFrame(conn *websocket.Conn, useZstd bool, data []byte) error {
 	return conn.WriteMessage(websocket.BinaryMessage, data)
 }
 
+func (h *Hub) ownerSession() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.ownerSessionID
+}
+
+func (h *Hub) allowsSession(sid string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.ownerSessionID == "" || len(h.browserConns) == 0 {
+		return true
+	}
+	return sid == h.ownerSessionID
+}
+
 func (h *Hub) resetSessionLocked(preserveOwner bool) {
 	for id, xConn := range h.x11Clients {
 		delete(h.x11Clients, id)
@@ -252,7 +317,9 @@ func (h *Hub) resetSessionLocked(preserveOwner bool) {
 	h.wal = nil
 	h.walBytes = 0
 	h.checkpointData = nil
-	printerStore.clear()
+	if h.onReset != nil {
+		h.onReset()
+	}
 	if preserveOwner {
 		h.checkpointSeq = h.walSeq
 		h.lastAckedWalSeq = h.walSeq
@@ -425,8 +492,26 @@ func (h *Hub) unackedBytesLocked() int {
 	return total
 }
 
+func (h *Hub) snapshotBrowsersLocked() []browserTarget {
+	conns := make([]browserTarget, 0, len(h.browserConns))
+	for conn, useZstd := range h.browserConns {
+		conns = append(conns, browserTarget{conn: conn, useZstd: useZstd})
+	}
+	return conns
+}
+
+func writeToBrowsers(conns []browserTarget, data []byte, label string) {
+	for _, t := range conns {
+		_ = t.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+		if err := writeWSFrame(t.conn, t.useZstd, data); err != nil {
+			log.Printf("[Hub] Error writing %s to browser: %v", label, err)
+			_ = t.conn.Close()
+		}
+	}
+}
+
 func (h *Hub) recordAndBroadcast(clientID uint32, data []byte, allowBackpressure bool) {
-	// Apply TCP backpressure when disconnected & WAL is full, OR when a slow browser has >2MB unacked in flight.
+	// Apply TCP backpressure when disconnected & WAL is full, OR when a slow browser exceeds maxInFlightUnackedBytes.
 	if allowBackpressure {
 		h.mu.Lock()
 		for h.ownerSessionID != "" {
@@ -461,24 +546,10 @@ func (h *Hub) recordAndBroadcast(clientID uint32, data []byte, allowBackpressure
 		}
 	}
 
-	type browserTarget struct {
-		conn    *websocket.Conn
-		useZstd bool
-	}
-	conns := make([]browserTarget, 0, len(h.browserConns))
-	for conn, useZstd := range h.browserConns {
-		conns = append(conns, browserTarget{conn: conn, useZstd: useZstd})
-	}
+	conns := h.snapshotBrowsersLocked()
 	h.mu.Unlock()
 
-	for _, t := range conns {
-		_ = t.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
-		err := writeWSFrame(t.conn, t.useZstd, data)
-		if err != nil {
-			log.Printf("[Hub] Error writing to browser (closing slow/dead socket): %v", err)
-			_ = t.conn.Close()
-		}
-	}
+	writeToBrowsers(conns, data, "frame")
 }
 
 func (h *Hub) hasZstdBrowser() bool {
@@ -499,24 +570,11 @@ func (h *Hub) broadcastEphemeral(data []byte) {
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 
-	type browserTarget struct {
-		conn    *websocket.Conn
-		useZstd bool
-	}
 	h.mu.RLock()
-	conns := make([]browserTarget, 0, len(h.browserConns))
-	for conn, useZstd := range h.browserConns {
-		conns = append(conns, browserTarget{conn: conn, useZstd: useZstd})
-	}
+	conns := h.snapshotBrowsersLocked()
 	h.mu.RUnlock()
 
-	for _, t := range conns {
-		_ = t.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
-		if err := writeWSFrame(t.conn, t.useZstd, data); err != nil {
-			log.Printf("[Hub] Error writing ephemeral frame to browser: %v", err)
-			_ = t.conn.Close()
-		}
-	}
+	writeToBrowsers(conns, data, "ephemeral frame")
 }
 
 func (h *Hub) registerX11Client(conn net.Conn) uint32 {
@@ -566,116 +624,9 @@ func (h *Hub) sendToX11Client(id uint32, payload []byte) {
 	}
 }
 
-// x11SwapDetector walks X11 client request headers without modifying the byte stream,
-// returning true when a read chunk contains at least one GLX SwapBuffers (major=143, minor=11).
-type x11SwapDetector struct {
-	handshakeDone bool
-	isLE          bool
-	hdrBuf        [12]byte
-	hdrLen        int
-	skipBytes     int
-}
-
-func (d *x11SwapDetector) feed(chunk []byte) bool {
-	sawSwap := false
-	i := 0
-	for i < len(chunk) {
-		if d.skipBytes > 0 {
-			n := len(chunk) - i
-			if n > d.skipBytes {
-				n = d.skipBytes
-			}
-			d.skipBytes -= n
-			i += n
-			continue
-		}
-
-		if !d.handshakeDone {
-			need := 12 - d.hdrLen
-			n := len(chunk) - i
-			if n > need {
-				n = need
-			}
-			copy(d.hdrBuf[d.hdrLen:], chunk[i:i+n])
-			d.hdrLen += n
-			i += n
-			if d.hdrLen < 12 {
-				break
-			}
-			d.isLE = d.hdrBuf[0] != 0x42
-			var authNameLen, authDataLen uint16
-			if d.isLE {
-				authNameLen = binary.LittleEndian.Uint16(d.hdrBuf[6:8])
-				authDataLen = binary.LittleEndian.Uint16(d.hdrBuf[8:10])
-			} else {
-				authNameLen = binary.BigEndian.Uint16(d.hdrBuf[6:8])
-				authDataLen = binary.BigEndian.Uint16(d.hdrBuf[8:10])
-			}
-			padName := int((authNameLen + 3) &^ 3)
-			padData := int((authDataLen + 3) &^ 3)
-			d.skipBytes = padName + padData
-			d.hdrLen = 0
-			d.handshakeDone = true
-			continue
-		}
-
-		// Read 4-byte X11 request header (or 8-byte BIG-REQUESTS header when lengthWords==0)
-		targetHdr := 4
-		if d.hdrLen >= 4 {
-			targetHdr = 8
-		}
-		need := targetHdr - d.hdrLen
-		n := len(chunk) - i
-		if n > need {
-			n = need
-		}
-		copy(d.hdrBuf[d.hdrLen:], chunk[i:i+n])
-		d.hdrLen += n
-		i += n
-		if d.hdrLen < 4 {
-			break
-		}
-
-		var lenWords uint16
-		if d.isLE {
-			lenWords = binary.LittleEndian.Uint16(d.hdrBuf[2:4])
-		} else {
-			lenWords = binary.BigEndian.Uint16(d.hdrBuf[2:4])
-		}
-
-		var totalBytes int
-		if lenWords == 0 {
-			if d.hdrLen < 8 {
-				continue // need 4 more bytes for BIG-REQUESTS length
-			}
-			var extWords uint32
-			if d.isLE {
-				extWords = binary.LittleEndian.Uint32(d.hdrBuf[4:8])
-			} else {
-				extWords = binary.BigEndian.Uint32(d.hdrBuf[4:8])
-			}
-			if extWords < 2 {
-				d.hdrLen = 0
-				break
-			}
-			totalBytes = int(extWords) * 4
-			d.skipBytes = totalBytes - 8
-		} else {
-			totalBytes = int(lenWords) * 4
-			d.skipBytes = totalBytes - 4
-		}
-
-		if d.hdrBuf[0] == 143 && d.hdrBuf[1] == 11 {
-			sawSwap = true
-		}
-		d.hdrLen = 0
-	}
-	return sawSwap
-}
-
-func handleX11Connection(conn net.Conn) {
-	clientID := hub.registerX11Client(conn)
-	defer hub.unregisterX11Client(clientID)
+func (app *BridgeApp) handleX11Connection(conn net.Conn) {
+	clientID := app.hub.registerX11Client(conn)
+	defer app.hub.unregisterX11Client(clientID)
 
 	proc := newX11StreamProcessor(clientID)
 	var lastSwapAt time.Time
@@ -686,11 +637,11 @@ func handleX11Connection(conn net.Conn) {
 		n, err := conn.Read(buf)
 		if n > 0 {
 			sawSwap := false
-			proc.feed(buf[:n], hub.hasZstdBrowser(), func(frame []byte, isSwap bool) {
+			proc.feed(buf[:n], app.hub.hasZstdBrowser(), func(frame []byte, isSwap bool) {
 				if isSwap {
 					sawSwap = true
 				}
-				hub.recordAndBroadcast(clientID, frame, true)
+				app.hub.recordAndBroadcast(clientID, frame, true)
 			})
 
 			// Pace uncapped indirect GLX SwapBuffers loops to ~60Hz so motion stays smooth and CPU stays low
@@ -721,16 +672,12 @@ func handleX11Connection(conn net.Conn) {
 	}
 }
 
-func handleWS(w http.ResponseWriter, r *http.Request) {
-	sessionID := readSessionCookie(r)
-	protoSID, selectedProto := readSessionProtocol(r)
-	if sessionID == "" {
-		sessionID = protoSID
-	}
+func (app *BridgeApp) handleWS(w http.ResponseWriter, r *http.Request) {
+	sessionID, selectedProto := resolveRequestSession(r)
 	useZstd := strings.EqualFold(r.URL.Query().Get("compress"), "zstd")
-	up := upgrader
+	up := app.wsUpgrader
 	if useZstd {
-		up = upgraderZstd
+		up = app.zstdUpgrader
 	}
 	var respHeader http.Header
 	if selectedProto != "" {
@@ -750,11 +697,11 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	ws.SetPongHandler(func(string) error {
 		return ws.SetReadDeadline(time.Now().Add(wsPongWait))
 	})
-	if err := hub.registerBrowser(ws, sessionID, useZstd); err != nil {
+	if err := app.hub.registerBrowser(ws, sessionID, useZstd); err != nil {
 		log.Printf("[WS] Session rejected: %v", err)
 		return
 	}
-	defer hub.unregisterBrowser(ws)
+	defer app.hub.unregisterBrowser(ws)
 
 	stopPing := make(chan struct{})
 	defer close(stopPing)
@@ -764,10 +711,10 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		for {
 			select {
 			case <-ticker.C:
-				hub.writeMu.Lock()
+				app.hub.writeMu.Lock()
 				_ = ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
 				err := ws.WriteMessage(websocket.PingMessage, nil)
-				hub.writeMu.Unlock()
+				app.hub.writeMu.Unlock()
 				if err != nil {
 					_ = ws.Close()
 					return
@@ -802,190 +749,296 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		switch op {
 		case MsgData:
 			targetClientID := binary.BigEndian.Uint32(data[1:5])
-			hub.sendToX11Client(targetClientID, data[5:])
+			app.hub.sendToX11Client(targetClientID, data[5:])
 		case MsgDisconnect:
 			targetClientID := binary.BigEndian.Uint32(data[1:5])
-			hub.unregisterX11Client(targetClientID)
+			app.hub.unregisterX11Client(targetClientID)
 		case MsgAck:
 			if len(data) >= 9 {
-				hub.handleAck(binary.BigEndian.Uint64(data[1:9]))
+				app.hub.handleAck(binary.BigEndian.Uint64(data[1:9]))
 			}
 		case MsgCheckpoint:
 			if len(data) >= 9 {
-				hub.handleCheckpoint(binary.BigEndian.Uint64(data[1:9]), data[9:])
+				app.hub.handleCheckpoint(binary.BigEndian.Uint64(data[1:9]), data[9:])
 			}
 		}
 	}
 }
 
-var (
-	launchedCmdsMu sync.Mutex
-	launchedCmds   []*exec.Cmd
-)
-
-func handleLaunch(displayNum int, ippPort int) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !checkSameOriginAPI(r) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
-		app := r.URL.Query().Get("app")
-		if app == "" {
-			http.Error(w, "missing app param", http.StatusBadRequest)
-			return
-		}
-
-		// Resolve tk_demo.tcl location
-		tkScript := "/app/scripts/tk_demo.tcl"
-		if _, err := os.Stat(tkScript); os.IsNotExist(err) {
-			if _, err := os.Stat("scripts/tk_demo.tcl"); err == nil {
-				tkScript = "scripts/tk_demo.tcl"
-			} else if _, err := os.Stat("../../scripts/tk_demo.tcl"); err == nil {
-				tkScript = "../../scripts/tk_demo.tcl"
-			} else {
-				tkScript = "/home/dsv/work/x-svelte/scripts/tk_demo.tcl"
-			}
-			if abs, err := filepath.Abs(tkScript); err == nil {
-				tkScript = abs
-			}
-		}
-
-		// Security: only allow safe known demo binaries or simple args
-		allowed := map[string][]string{
-			"xmessage":      {"xmessage", "-center", "Hello from X11 on Svelte 5!"},
-			"xeyes":         {"xeyes"},
-			"xdpyinfo":      {"xdpyinfo"},
-			"xprop":         {"xprop", "-root"},
-			"xev":           {"xev"},
-			"xlsclients":    {"xlsclients"},
-			"xcalc":         {"xcalc"},
-			"xterm":         {"xterm"},
-			"top":           {"xterm", "-title", "xterm (top)", "-e", "top"},
-			"mc":            {"xterm", "-title", "xterm (Midnight Commander)", "-e", "mc"},
-			"xlogo":         {"xlogo"},
-			"xclock":        {"xclock"},
-			"xclock-dig":    {"xclock", "-digital", "-update", "1"},
-			"xload":         {"xload"},
-			"xedit":         {"xedit", "-xrm", "*geometry: 500x400"},
-			"xgc":           {"xgc"},
-			"oneko":         {"oneko"},
-			"xosview":       {"xosview"},
-			"tk_demo":       {"wish", tkScript},
-			"wish":          {"wish"},
-			"wine_mine":     {"wine", "winemine.exe"},
-			"winemine":      {"wine", "winemine.exe"},
-			"wine_notepad":  {"wine", "notepad.exe"},
-			"notepad":       {"wine", "notepad.exe"},
-			"wine_wordpad":  {"wine", "wordpad.exe"},
-			"wordpad":       {"wine", "wordpad.exe"},
-			"wine_regedit":  {"wine", "regedit.exe"},
-			"regedit":       {"wine", "regedit.exe"},
-			"wine_calc":     {"xcalc"},
-			"calc":          {"xcalc"},
-			"wine_cfg":      {"wine", "winecfg.exe"},
-			"winecfg":       {"wine", "winecfg.exe"},
-			"wine_file":     {"wine", "winefile.exe"},
-			"winefile":      {"wine", "winefile.exe"},
-			"glxgears":      {"glxgears"},
-			"glxinfo":       {"xterm", "-title", "GLX Info", "-hold", "-e", "glxinfo"},
-			"onlyoffice":    {"onlyoffice-desktopeditors", "--no-sandbox", "--disable-gpu", "--disable-gpu-compositing", "--disable-dev-shm-usage"},
-		}
-
-		args, ok := allowed[app]
-		if !ok {
-			http.Error(w, "app not in allowlist", http.StatusForbidden)
-			return
-		}
-
-		if args[0] == "oneko" {
-			if p, err := exec.LookPath("oneko"); err == nil {
-				args[0] = p
-			} else if _, err := os.Stat("/usr/games/oneko"); err == nil {
-				args[0] = "/usr/games/oneko"
-			}
-		}
-
-		homeDir, _ := os.UserHomeDir()
-
-		cmd := exec.Command(args[0], args[1:]...)
-		if homeDir != "" {
-			cmd.Dir = homeDir
-		}
-		cmdEnv := append(os.Environ(),
-			fmt.Sprintf("DISPLAY=:%d", displayNum),
-			"WINEDEBUG=-all",
-		)
-		if ippPort > 0 {
-			cmdEnv = append(cmdEnv, fmt.Sprintf("CUPS_SERVER=127.0.0.1:%d", ippPort))
-		}
-		if app == "glxgears" {
-			// Offload legacy GL 1.x apps to browser WebGL2 via Indirect GLX
-			cmdEnv = append(cmdEnv, "LIBGL_ALWAYS_INDIRECT=1")
-		}
-		if app == "onlyoffice" {
-			// Force Qt/CEF software X11 rendering without MIT-SHM or DRI3 inside container
-			cmdEnv = append(cmdEnv,
-				"QT_X11_NO_MITSHM=1",
-				"QT_QPA_PLATFORM=xcb",
-				"LIBGL_ALWAYS_SOFTWARE=1",
-				"XDG_RUNTIME_DIR=/tmp/runtime-appuser",
-			)
-			_ = os.MkdirAll("/tmp/runtime-appuser", 0700)
-		}
-		if os.Getenv("WINEPREFIX") == "" {
-			if homeDir != "" {
-				cmdEnv = append(cmdEnv, "WINEPREFIX="+filepath.Join(homeDir, ".wine"))
-			} else {
-				cmdEnv = append(cmdEnv, "WINEPREFIX=/tmp/.wine")
-			}
-		}
-		// Include local bin paths if present
-		extraPaths := []string{"/opt/wine-devel/bin", "/usr/games", "/app/bin"}
-		if homeDir != "" {
-			extraPaths = append([]string{filepath.Join(homeDir, ".local/bin")}, extraPaths...)
-		}
-		currentPath := os.Getenv("PATH")
-		for _, ep := range extraPaths {
-			if fi, err := os.Stat(ep); err == nil && fi.IsDir() {
-				currentPath = ep + ":" + currentPath
-			}
-		}
-		cmdEnv = append(cmdEnv, "PATH="+currentPath)
-
-		// Set library paths if available
-		if homeDir != "" {
-			localLib := filepath.Join(homeDir, ".local/lib")
-			if fi, err := os.Stat(localLib); err == nil && fi.IsDir() {
-				cmdEnv = append(cmdEnv, "LD_LIBRARY_PATH="+localLib+":"+os.Getenv("LD_LIBRARY_PATH"))
-			}
-			tclPath := filepath.Join(homeDir, ".local/usr/share/tcltk/tcl8.6")
-			if fi, err := os.Stat(tclPath); err == nil && fi.IsDir() {
-				cmdEnv = append(cmdEnv, "TCL_LIBRARY="+tclPath)
-			}
-			tkPath := filepath.Join(homeDir, ".local/usr/share/tcltk/tk8.6")
-			if fi, err := os.Stat(tkPath); err == nil && fi.IsDir() {
-				cmdEnv = append(cmdEnv, "TK_LIBRARY="+tkPath)
-			}
-		}
-
-		cmd.Env = cmdEnv
-
-		launchedCmdsMu.Lock()
-		launchedCmds = append(launchedCmds, cmd)
-		launchedCmdsMu.Unlock()
-
-		go func() {
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				log.Printf("[Launch] Command %q exited with error: %v, out: %s", app, err, string(out))
-			} else {
-				log.Printf("[Launch] Command %q completed successfully: %s", app, string(out))
-			}
-		}()
-
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"status":"launched","app":%q,"display":":%d"}`+"\n", app, displayNum)
+func (app *BridgeApp) handleLaunch(w http.ResponseWriter, r *http.Request) {
+	if !app.checkSameOriginAPI(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
 	}
+	displayNum := app.cfg.DisplayNum
+	ippPort := app.cfg.IPPPort
+	appName := r.URL.Query().Get("app")
+	if appName == "" {
+		http.Error(w, "missing app param", http.StatusBadRequest)
+		return
+	}
+
+	// Resolve tk_demo.tcl location
+	tkScript := "/app/scripts/tk_demo.tcl"
+	if _, err := os.Stat(tkScript); os.IsNotExist(err) {
+		if _, err := os.Stat("scripts/tk_demo.tcl"); err == nil {
+			tkScript = "scripts/tk_demo.tcl"
+		} else if _, err := os.Stat("../../scripts/tk_demo.tcl"); err == nil {
+			tkScript = "../../scripts/tk_demo.tcl"
+		}
+		if abs, err := filepath.Abs(tkScript); err == nil {
+			tkScript = abs
+		}
+	}
+
+	// Security: only allow safe known demo binaries or simple args
+	allowed := map[string][]string{
+		"xmessage":     {"xmessage", "-center", "Hello from X11 on Svelte 5!"},
+		"xeyes":        {"xeyes"},
+		"xdpyinfo":     {"xdpyinfo"},
+		"xprop":        {"xprop", "-root"},
+		"xev":          {"xev"},
+		"xlsclients":   {"xlsclients"},
+		"xcalc":        {"xcalc"},
+		"xterm":        {"xterm"},
+		"top":          {"xterm", "-title", "xterm (top)", "-e", "top"},
+		"mc":           {"xterm", "-title", "xterm (Midnight Commander)", "-e", "mc"},
+		"xlogo":        {"xlogo"},
+		"xclock":       {"xclock"},
+		"xclock-dig":   {"xclock", "-digital", "-update", "1"},
+		"xload":        {"xload"},
+		"xedit":        {"xedit", "-xrm", "*geometry: 500x400"},
+		"xgc":          {"xgc"},
+		"oneko":        {"oneko"},
+		"xosview":      {"xosview"},
+		"tk_demo":      {"wish", tkScript},
+		"wish":         {"wish"},
+		"wine_mine":    {"wine", "winemine.exe"},
+		"winemine":     {"wine", "winemine.exe"},
+		"wine_notepad": {"wine", "notepad.exe"},
+		"notepad":      {"wine", "notepad.exe"},
+		"wine_wordpad": {"wine", "wordpad.exe"},
+		"wordpad":      {"wine", "wordpad.exe"},
+		"wine_regedit": {"wine", "regedit.exe"},
+		"regedit":      {"wine", "regedit.exe"},
+		"wine_calc":    {"xcalc"},
+		"calc":         {"xcalc"},
+		"wine_cfg":     {"wine", "winecfg.exe"},
+		"winecfg":      {"wine", "winecfg.exe"},
+		"wine_file":    {"wine", "winefile.exe"},
+		"winefile":     {"wine", "winefile.exe"},
+		"glxgears":     {"glxgears"},
+		"glxinfo":      {"xterm", "-title", "GLX Info", "-hold", "-e", "glxinfo"},
+		"onlyoffice":   {"onlyoffice-desktopeditors", "--no-sandbox", "--disable-gpu", "--disable-gpu-compositing", "--disable-dev-shm-usage"},
+	}
+
+	args, ok := allowed[appName]
+	if !ok {
+		http.Error(w, "app not in allowlist", http.StatusForbidden)
+		return
+	}
+
+	if args[0] == "oneko" {
+		if p, err := exec.LookPath("oneko"); err == nil {
+			args[0] = p
+		} else if _, err := os.Stat("/usr/games/oneko"); err == nil {
+			args[0] = "/usr/games/oneko"
+		}
+	}
+
+	homeDir, _ := os.UserHomeDir()
+
+	cmd := exec.Command(args[0], args[1:]...)
+	if homeDir != "" {
+		cmd.Dir = homeDir
+	}
+	cmdEnv := append(os.Environ(),
+		fmt.Sprintf("DISPLAY=:%d", displayNum),
+		"WINEDEBUG=-all",
+	)
+	if ippPort > 0 {
+		cmdEnv = append(cmdEnv, fmt.Sprintf("CUPS_SERVER=127.0.0.1:%d", ippPort))
+	}
+	if appName == "glxgears" {
+		// Offload legacy GL 1.x apps to browser WebGL2 via Indirect GLX
+		cmdEnv = append(cmdEnv, "LIBGL_ALWAYS_INDIRECT=1")
+	}
+	if appName == "onlyoffice" {
+		// Force Qt/CEF software X11 rendering without MIT-SHM or DRI3 inside container
+		cmdEnv = append(cmdEnv,
+			"QT_X11_NO_MITSHM=1",
+			"QT_QPA_PLATFORM=xcb",
+			"LIBGL_ALWAYS_SOFTWARE=1",
+			"XDG_RUNTIME_DIR=/tmp/runtime-appuser",
+		)
+		_ = os.MkdirAll("/tmp/runtime-appuser", 0700)
+	}
+	if os.Getenv("WINEPREFIX") == "" {
+		if homeDir != "" {
+			cmdEnv = append(cmdEnv, "WINEPREFIX="+filepath.Join(homeDir, ".wine"))
+		} else {
+			cmdEnv = append(cmdEnv, "WINEPREFIX=/tmp/.wine")
+		}
+	}
+	// Include local bin paths if present
+	extraPaths := []string{"/opt/wine-devel/bin", "/usr/games", "/app/bin"}
+	if homeDir != "" {
+		extraPaths = append([]string{filepath.Join(homeDir, ".local/bin")}, extraPaths...)
+	}
+	currentPath := os.Getenv("PATH")
+	for _, ep := range extraPaths {
+		if fi, err := os.Stat(ep); err == nil && fi.IsDir() {
+			currentPath = ep + ":" + currentPath
+		}
+	}
+	cmdEnv = append(cmdEnv, "PATH="+currentPath)
+
+	// Set library paths if available
+	if homeDir != "" {
+		localLib := filepath.Join(homeDir, ".local/lib")
+		if fi, err := os.Stat(localLib); err == nil && fi.IsDir() {
+			cmdEnv = append(cmdEnv, "LD_LIBRARY_PATH="+localLib+":"+os.Getenv("LD_LIBRARY_PATH"))
+		}
+		tclPath := filepath.Join(homeDir, ".local/usr/share/tcltk/tcl8.6")
+		if fi, err := os.Stat(tclPath); err == nil && fi.IsDir() {
+			cmdEnv = append(cmdEnv, "TCL_LIBRARY="+tclPath)
+		}
+		tkPath := filepath.Join(homeDir, ".local/usr/share/tcltk/tk8.6")
+		if fi, err := os.Stat(tkPath); err == nil && fi.IsDir() {
+			cmdEnv = append(cmdEnv, "TK_LIBRARY="+tkPath)
+		}
+	}
+
+	cmd.Env = cmdEnv
+
+	app.launchedMu.Lock()
+	app.launchedCmds = append(app.launchedCmds, cmd)
+	app.launchedMu.Unlock()
+
+	go func() {
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			log.Printf("[Launch] Command %q exited with error: %v, out: %s", appName, err, string(out))
+		} else {
+			log.Printf("[Launch] Command %q completed successfully: %s", appName, string(out))
+		}
+	}()
+
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"status":"launched","app":%q,"display":":%d"}`+"\n", appName, displayNum)
+}
+
+func (app *BridgeApp) handleSession(w http.ResponseWriter, r *http.Request) {
+	if !app.checkSameOriginAPI(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	sid := ensureSessionCookie(w, r)
+	app.hub.mu.RLock()
+	hasActive := sid != "" && app.hub.ownerSessionID == sid && (len(app.hub.x11Clients) > 0 || len(app.hub.checkpointData) > 0 || len(app.hub.wal) > 0)
+	x11Count := len(app.hub.x11Clients)
+	cpSeq := app.hub.checkpointSeq
+	walLen := len(app.hub.wal)
+	app.hub.mu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"session_ready":%t,"has_active_session":%t,"x11_clients":%d,"checkpoint_seq":%d,"wal_entries":%d}`+"\n",
+		sid != "", hasActive, x11Count, cpSeq, walLen)
+}
+
+func (app *BridgeApp) handleKillAll(w http.ResponseWriter, r *http.Request) {
+	if !app.checkSameOriginAPI(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	app.launchedMu.Lock()
+	count := 0
+	for _, cmd := range app.launchedCmds {
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			count++
+		}
+	}
+	app.launchedCmds = nil
+	app.launchedMu.Unlock()
+
+	// Terminate wineserver and X11 child processes
+	_ = exec.Command("wineserver", "-k").Run()
+	for _, bin := range []string{"winemine", "notepad", "winefile", "xterm", "xeyes", "xcalc", "xclock", "xlogo", "oneko", "wish", "DesktopEditors", "editors_helper"} {
+		_ = exec.Command("pkill", "-9", "-f", bin).Run()
+	}
+
+	// Close any open X11 client connections and notify connected browser cleanly
+	app.hub.mu.RLock()
+	clientIDs := make([]uint32, 0, len(app.hub.x11Clients))
+	for id := range app.hub.x11Clients {
+		clientIDs = append(clientIDs, id)
+	}
+	app.hub.mu.RUnlock()
+	for _, id := range clientIDs {
+		app.hub.unregisterX11Client(id)
+	}
+	app.hub.mu.Lock()
+	app.hub.resetSessionLocked(len(app.hub.browserConns) > 0)
+	app.hub.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"status":"killed","count":%d}`+"\n", count)
+}
+
+func (app *BridgeApp) handleStatus(w http.ResponseWriter, r *http.Request) {
+	app.hub.mu.RLock()
+	defer app.hub.mu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"display":":%d","browsers":%d,"x11_clients":%d,"checkpoint_seq":%d,"wal_bytes":%d}`+"\n",
+		app.cfg.DisplayNum, len(app.hub.browserConns), len(app.hub.x11Clients), app.hub.checkpointSeq, app.hub.walBytes)
+}
+
+func (app *BridgeApp) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", app.handleWS)
+	mux.HandleFunc("/ws/audio", app.audio.HandleWS)
+	mux.HandleFunc("/api/session", app.handleSession)
+	mux.HandleFunc("/api/launch", app.handleLaunch)
+	mux.HandleFunc("/api/kill-all", app.handleKillAll)
+	mux.HandleFunc("/api/status", app.handleStatus)
+	if app.cfg.FilesRoot != "" {
+		registerFileRoutes(mux, app.cfg.FilesRoot, app.checkSameOriginAPI)
+	}
+	app.registerPrintRoutes(mux)
+
+	if app.cfg.StaticDir != "" {
+		if stat, err := os.Stat(app.cfg.StaticDir); err == nil && stat.IsDir() {
+			log.Printf("[HTTP] Serving static files from %s", app.cfg.StaticDir)
+			fs := http.FileServer(http.Dir(app.cfg.StaticDir))
+			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+					ensureSessionCookie(w, r)
+				} else if r.URL.Path == "/manifest.webmanifest" {
+					w.Header().Set("Content-Type", "application/manifest+json")
+				} else if r.URL.Path == "/sw.js" {
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set("Service-Worker-Allowed", "/")
+				}
+				fs.ServeHTTP(w, r)
+			})
+			return mux
+		}
+	}
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte(`<!DOCTYPE html>
+<html>
+<head><title>X-Svelte Bridge</title></head>
+<body style="font-family:sans-serif;background:#1e1e2e;color:#cdd6f4;padding:2rem;">
+  <h2>X-Svelte Remote Display Server Bridge</h2>
+  <p>X11 listening on <code>DISPLAY=:` + fmt.Sprintf("%d", app.cfg.DisplayNum) + `</code></p>
+  <p>WebSocket endpoint: <code>/ws</code></p>
+  <p>Start the Vite dev server with <code>cd client && npm run dev</code></p>
+</body>
+</html>`))
+	})
+	return mux
 }
 
 type fileEntry struct {
@@ -1053,9 +1106,12 @@ func resolveSafePath(root, rel string) (string, error) {
 	return filepath.Join(parentReal, filepath.Base(joined)), nil
 }
 
-func registerFileRoutes(mux *http.ServeMux, filesRoot string) {
+func registerFileRoutes(mux *http.ServeMux, filesRoot string, checkSameOrigin func(*http.Request) bool) {
+	if checkSameOrigin == nil {
+		checkSameOrigin = func(r *http.Request) bool { return checkSameOriginAPIFor(r, nil) }
+	}
 	mux.HandleFunc("/api/files", func(w http.ResponseWriter, r *http.Request) {
-		if !checkSameOriginAPI(r) {
+		if !checkSameOrigin(r) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
@@ -1131,7 +1187,7 @@ func registerFileRoutes(mux *http.ServeMux, filesRoot string) {
 	})
 
 	mux.HandleFunc("/api/files/upload", func(w http.ResponseWriter, r *http.Request) {
-		if !checkSameOriginAPI(r) {
+		if !checkSameOrigin(r) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
@@ -1212,7 +1268,7 @@ func registerFileRoutes(mux *http.ServeMux, filesRoot string) {
 	})
 
 	mux.HandleFunc("/api/files/download", func(w http.ResponseWriter, r *http.Request) {
-		if !checkSameOriginAPI(r) {
+		if !checkSameOrigin(r) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
@@ -1270,11 +1326,22 @@ func main() {
 	}
 	log.Printf("[Files] Shared transfer directory: %s", filesRoot)
 
+	var allowedOrigins []string
 	for _, o := range strings.Split(*allowedOriginsFlag, ",") {
 		if trimmed := strings.TrimSpace(o); trimmed != "" {
 			allowedOrigins = append(allowedOrigins, trimmed)
 		}
 	}
+
+	app := newBridgeApp(BridgeConfig{
+		DisplayNum:     *displayNum,
+		IPPPort:        *ippPort,
+		StaticDir:      *staticDir,
+		FilesRoot:      filesRoot,
+		AllowedOrigins: allowedOrigins,
+		AudioRate:      *audioRateFlag,
+		AudioChannels:  *audioChannelsFlag,
+	})
 
 	// Ensure /opt/wine-devel/bin, /usr/games, and local paths are in process PATH for exec.LookPath
 	pathList := []string{"/opt/wine-devel/bin", "/usr/games", "/app/bin"}
@@ -1323,7 +1390,7 @@ func main() {
 				log.Printf("[X11] TCP accept error: %v", err)
 				return
 			}
-			go handleX11Connection(conn)
+			go app.handleX11Connection(conn)
 		}
 	}()
 
@@ -1343,7 +1410,7 @@ func main() {
 				if err != nil {
 					return
 				}
-				go handleX11Connection(conn)
+				go app.handleX11Connection(conn)
 			}
 		}()
 	} else {
@@ -1351,120 +1418,19 @@ func main() {
 	}
 
 	// 3. Start PulseAudio pipe-sink audio streamer (optional, waits silently if FIFO is absent)
-	audioHub := newAudioHub(*audioRateFlag, *audioChannelsFlag)
 	if *audioFIFOFlag != "" {
-		go audioHub.RunFIFO(context.Background(), *audioFIFOFlag)
+		go app.audio.RunFIFO(context.Background(), *audioFIFOFlag)
 	}
 
-	// 4. HTTP and WebSocket routes
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", handleWS)
-	mux.HandleFunc("/ws/audio", audioHub.HandleWS)
-	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
-		if !checkSameOriginAPI(r) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
-		sid := ensureSessionCookie(w, r)
-		hub.mu.RLock()
-		hasActive := sid != "" && hub.ownerSessionID == sid && (len(hub.x11Clients) > 0 || len(hub.checkpointData) > 0 || len(hub.wal) > 0)
-		x11Count := len(hub.x11Clients)
-		cpSeq := hub.checkpointSeq
-		walLen := len(hub.wal)
-		hub.mu.RUnlock()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"session_ready":%t,"has_active_session":%t,"x11_clients":%d,"checkpoint_seq":%d,"wal_entries":%d}`+"\n",
-			sid != "", hasActive, x11Count, cpSeq, walLen)
-	})
-	mux.HandleFunc("/api/launch", handleLaunch(*displayNum, *ippPort))
-	mux.HandleFunc("/api/kill-all", func(w http.ResponseWriter, r *http.Request) {
-		if !checkSameOriginAPI(r) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
-		launchedCmdsMu.Lock()
-		defer launchedCmdsMu.Unlock()
-		count := 0
-		for _, cmd := range launchedCmds {
-			if cmd != nil && cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				count++
-			}
-		}
-		launchedCmds = nil
-
-		// Terminate wineserver and X11 child processes
-		_ = exec.Command("wineserver", "-k").Run()
-		for _, bin := range []string{"winemine", "notepad", "winefile", "xterm", "xeyes", "xcalc", "xclock", "xlogo", "oneko", "wish", "DesktopEditors", "editors_helper"} {
-			_ = exec.Command("pkill", "-9", "-f", bin).Run()
-		}
-
-		// Close any open X11 client connections and notify connected browser cleanly
-		hub.mu.RLock()
-		clientIDs := make([]uint32, 0, len(hub.x11Clients))
-		for id := range hub.x11Clients {
-			clientIDs = append(clientIDs, id)
-		}
-		hub.mu.RUnlock()
-		for _, id := range clientIDs {
-			hub.unregisterX11Client(id)
-		}
-		hub.mu.Lock()
-		hub.resetSessionLocked(len(hub.browserConns) > 0)
-		hub.mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"status":"killed","count":%d}`+"\n", count)
-	})
-	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
-		hub.mu.RLock()
-		defer hub.mu.RUnlock()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"display":":%d","browsers":%d,"x11_clients":%d,"checkpoint_seq":%d,"wal_bytes":%d}`+"\n",
-			*displayNum, len(hub.browserConns), len(hub.x11Clients), hub.checkpointSeq, hub.walBytes)
-	})
-	registerFileRoutes(mux, filesRoot)
-	registerPrintRoutes(mux)
-
+	// 4. Start Virtual IPP PDF printer (optional)
 	if *ippPort > 0 {
-		startIPPServer(fmt.Sprintf("%s:%d", *bindAddr, *ippPort))
+		app.startIPPServer(fmt.Sprintf("%s:%d", *bindAddr, *ippPort))
 	}
 
-	// Static file handler (ensures persistent HttpOnly session cookie on page load)
-	if stat, err := os.Stat(*staticDir); err == nil && stat.IsDir() {
-		log.Printf("[HTTP] Serving static files from %s", *staticDir)
-		fs := http.FileServer(http.Dir(*staticDir))
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/" || r.URL.Path == "/index.html" {
-				ensureSessionCookie(w, r)
-			} else if r.URL.Path == "/manifest.webmanifest" {
-				w.Header().Set("Content-Type", "application/manifest+json")
-			} else if r.URL.Path == "/sw.js" {
-				w.Header().Set("Cache-Control", "no-cache")
-				w.Header().Set("Service-Worker-Allowed", "/")
-			}
-			fs.ServeHTTP(w, r)
-		})
-	} else {
-		log.Printf("[HTTP] Static directory %s not found; serving placeholder", *staticDir)
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "text/html")
-			w.Write([]byte(`<!DOCTYPE html>
-<html>
-<head><title>X-Svelte Bridge</title></head>
-<body style="font-family:sans-serif;background:#1e1e2e;color:#cdd6f4;padding:2rem;">
-  <h2>X-Svelte Remote Display Server Bridge</h2>
-  <p>X11 listening on <code>DISPLAY=:` + fmt.Sprintf("%d", *displayNum) + `</code></p>
-  <p>WebSocket endpoint: <code>/ws</code></p>
-  <p>Start the Vite dev server with <code>cd client && npm run dev</code></p>
-</body>
-</html>`))
-		})
-	}
-
+	// 5. Start HTTP & WebSocket server
 	httpAddr := fmt.Sprintf("%s:%d", *bindAddr, *wsPort)
 	log.Printf("[HTTP] Web/WS server running at http://%s:%d", *bindAddr, *wsPort)
-	if err := http.ListenAndServe(httpAddr, mux); err != nil {
+	if err := http.ListenAndServe(httpAddr, app.Handler()); err != nil {
 		log.Fatalf("HTTP server error: %v", err)
 	}
 }

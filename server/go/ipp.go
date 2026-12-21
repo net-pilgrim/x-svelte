@@ -164,8 +164,6 @@ func (s *printStore) clear() {
 	s.mu.Unlock()
 }
 
-var printerStore = newPrintStore()
-
 type ippRequest struct {
 	Major      byte
 	Minor      byte
@@ -323,9 +321,9 @@ func (w *ippWriter) bytes() []byte {
 	return w.buf.Bytes()
 }
 
-func writePrinterAttrs(w *ippWriter, host string) {
+func writePrinterAttrs(w *ippWriter, host string, started time.Time) {
 	printerURI := fmt.Sprintf("ipp://%s/printers/%s", host, ippPrinterName)
-	uptime := int32(time.Since(printerStore.started).Seconds())
+	uptime := int32(time.Since(started).Seconds())
 	if uptime < 1 {
 		uptime = 1
 	}
@@ -575,123 +573,120 @@ func (h *Hub) notifyPrintJob(job *printJob) {
 	h.broadcastEphemeral(pkt)
 }
 
-func handleIPP(w http.ResponseWriter, r *http.Request) {
-	// Serve PPD for GTK3/LibreOffice/CUPS printer capabilities
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		if strings.HasSuffix(r.URL.Path, ".ppd") {
-			w.Header().Set("Content-Type", "application/vnd.cups-ppd")
-			if r.Method == http.MethodGet {
-				_, _ = io.WriteString(w, virtualPrinterPPD)
-			}
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain")
-		_, _ = io.WriteString(w, "X-Svelte Virtual IPP Printer\n")
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, maxPrintBytes+64*1024)
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "failed to read IPP request", http.StatusRequestEntityTooLarge)
-		return
-	}
-	req, err := parseIPPRequest(raw)
-	if err != nil {
-		resp := newIPPResponse(2, 0, ippStatusBadRequest, 1)
-		w.Header().Set("Content-Type", "application/ipp")
-		_, _ = w.Write(resp.bytes())
-		return
-	}
-
-	host := r.Host
-	if host == "" {
-		host = "127.0.0.1:6631"
-	}
-
-	var resp *ippWriter
-	switch req.OpID {
-	case ippOpCupsGetPrinters, ippOpCupsGetDefault, ippOpGetPrinterAttributes:
-		resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
-		writePrinterAttrs(resp, host)
-
-	case ippOpValidateJob:
-		resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
-
-	case ippOpCreateJob:
-		numID := printerStore.createPending(req.JobName)
-		resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
-		resp.group(ippTagJob)
-		resp.str(ippTagURI, "job-uri", fmt.Sprintf("ipp://%s/jobs/%d", host, numID))
-		resp.int32(ippTagInteger, "job-id", numID)
-		resp.int32(ippTagEnum, "job-state", 4) // pending-held until Send-Document
-		resp.str(ippTagKeyword, "job-state-reasons", "job-incoming")
-
-	case ippOpPrintJob, ippOpSendDocument:
-		numID := req.JobID
-		title := req.JobName
-		if req.OpID == ippOpSendDocument && numID > 0 {
-			title = printerStore.takePendingTitle(numID, title)
-		}
-		pdf, convErr := normalizeToPDF(req.DocData, req.DocFormat)
-		if convErr != nil {
-			log.Printf("[IPP] Rejected print job %q (%s, %d bytes): %v", title, req.DocFormat, len(req.DocData), convErr)
-			resp = newIPPResponse(req.Major, req.Minor, ippStatusFormatNotSupported, req.ReqID)
-			resp.str(ippTagText, "status-message", convErr.Error())
-		} else {
-			job := printerStore.add(numID, title, pdf)
-			log.Printf("[IPP] Queued browser print job #%d %q (%d bytes PDF)", job.NumericID, job.Title, len(job.PDF))
-			hub.notifyPrintJob(job)
-			resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
-			resp.group(ippTagJob)
-			resp.str(ippTagURI, "job-uri", fmt.Sprintf("ipp://%s/jobs/%d", host, job.NumericID))
-			resp.int32(ippTagInteger, "job-id", job.NumericID)
-			resp.int32(ippTagEnum, "job-state", 9) // completed
-			resp.str(ippTagKeyword, "job-state-reasons", "job-completed-successfully")
-		}
-
-	case ippOpGetJobAttributes:
-		numID := req.JobID
-		if numID <= 0 {
-			numID = 1
-		}
-		resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
-		resp.group(ippTagJob)
-		resp.str(ippTagURI, "job-uri", fmt.Sprintf("ipp://%s/jobs/%d", host, numID))
-		resp.int32(ippTagInteger, "job-id", numID)
-		resp.int32(ippTagEnum, "job-state", 9) // completed
-		resp.str(ippTagKeyword, "job-state-reasons", "job-completed-successfully")
-
-	case ippOpGetJobs, ippOpCancelJob:
-		resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
-
-	default:
-		log.Printf("[IPP] Unsupported operation 0x%04x", req.OpID)
-		resp = newIPPResponse(req.Major, req.Minor, ippStatusOpNotSupported, req.ReqID)
-	}
-
-	w.Header().Set("Content-Type", "application/ipp")
-	_, _ = w.Write(resp.bytes())
+func writeJobStatus(resp *ippWriter, host string, numID int32, state int32, reason string) {
+	resp.group(ippTagJob)
+	resp.str(ippTagURI, "job-uri", fmt.Sprintf("ipp://%s/jobs/%d", host, numID))
+	resp.int32(ippTagInteger, "job-id", numID)
+	resp.int32(ippTagEnum, "job-state", state)
+	resp.str(ippTagKeyword, "job-state-reasons", reason)
 }
 
-func registerPrintRoutes(mux *http.ServeMux) {
+func newIPPHandler(store *printStore, onQueued func(*printJob)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// Serve PPD for GTK3/LibreOffice/CUPS printer capabilities
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			if strings.HasSuffix(r.URL.Path, ".ppd") {
+				w.Header().Set("Content-Type", "application/vnd.cups-ppd")
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, virtualPrinterPPD)
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, "X-Svelte Virtual IPP Printer\n")
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxPrintBytes+64*1024)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "failed to read IPP request", http.StatusRequestEntityTooLarge)
+			return
+		}
+		req, err := parseIPPRequest(raw)
+		if err != nil {
+			resp := newIPPResponse(2, 0, ippStatusBadRequest, 1)
+			w.Header().Set("Content-Type", "application/ipp")
+			_, _ = w.Write(resp.bytes())
+			return
+		}
+
+		host := r.Host
+		if host == "" {
+			host = "127.0.0.1:6631"
+		}
+
+		var resp *ippWriter
+		switch req.OpID {
+		case ippOpCupsGetPrinters, ippOpCupsGetDefault, ippOpGetPrinterAttributes:
+			resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
+			writePrinterAttrs(resp, host, store.started)
+
+		case ippOpValidateJob:
+			resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
+
+		case ippOpCreateJob:
+			numID := store.createPending(req.JobName)
+			resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
+			writeJobStatus(resp, host, numID, 4, "job-incoming") // pending-held until Send-Document
+
+		case ippOpPrintJob, ippOpSendDocument:
+			numID := req.JobID
+			title := req.JobName
+			if req.OpID == ippOpSendDocument && numID > 0 {
+				title = store.takePendingTitle(numID, title)
+			}
+			pdf, convErr := normalizeToPDF(req.DocData, req.DocFormat)
+			if convErr != nil {
+				log.Printf("[IPP] Rejected print job %q (%s, %d bytes): %v", title, req.DocFormat, len(req.DocData), convErr)
+				resp = newIPPResponse(req.Major, req.Minor, ippStatusFormatNotSupported, req.ReqID)
+				resp.str(ippTagText, "status-message", convErr.Error())
+			} else {
+				job := store.add(numID, title, pdf)
+				log.Printf("[IPP] Queued browser print job #%d %q (%d bytes PDF)", job.NumericID, job.Title, len(job.PDF))
+				if onQueued != nil {
+					onQueued(job)
+				}
+				resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
+				writeJobStatus(resp, host, job.NumericID, 9, "job-completed-successfully")
+			}
+
+		case ippOpGetJobAttributes:
+			numID := req.JobID
+			if numID <= 0 {
+				numID = 1
+			}
+			resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
+			writeJobStatus(resp, host, numID, 9, "job-completed-successfully")
+
+		case ippOpGetJobs, ippOpCancelJob:
+			resp = newIPPResponse(req.Major, req.Minor, ippStatusOK, req.ReqID)
+
+		default:
+			log.Printf("[IPP] Unsupported operation 0x%04x", req.OpID)
+			resp = newIPPResponse(req.Major, req.Minor, ippStatusOpNotSupported, req.ReqID)
+		}
+
+		w.Header().Set("Content-Type", "application/ipp")
+		_, _ = w.Write(resp.bytes())
+	}
+}
+
+func (app *BridgeApp) registerPrintRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/print/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !checkSameOriginAPI(r) {
+		if !app.checkSameOriginAPI(r) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
-		hub.mu.RLock()
-		owner := hub.ownerSessionID
-		hub.mu.RUnlock()
-		if owner != "" && readSessionCookie(r) != owner {
+		if owner := app.hub.ownerSession(); owner != "" && readSessionCookie(r) != owner {
 			http.Error(w, "forbidden session", http.StatusForbidden)
 			return
 		}
@@ -701,7 +696,7 @@ func registerPrintRoutes(mux *http.ServeMux) {
 			http.Error(w, "invalid job id", http.StatusBadRequest)
 			return
 		}
-		job := printerStore.get(id)
+		job := app.printers.get(id)
 		if job == nil {
 			http.Error(w, "print job not found", http.StatusNotFound)
 			return
@@ -729,10 +724,14 @@ func registerPrintRoutes(mux *http.ServeMux) {
 	})
 }
 
-func startIPPServer(addr string) {
+func (app *BridgeApp) ippHandler() http.HandlerFunc {
+	return newIPPHandler(app.printers, app.hub.notifyPrintJob)
+}
+
+func (app *BridgeApp) startIPPServer(addr string) {
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           http.HandlerFunc(handleIPP),
+		Handler:           app.ippHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

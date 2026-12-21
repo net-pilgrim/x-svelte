@@ -21,35 +21,40 @@ const (
 	audioSilenceThreshold  = 2  // |sample| <= 2 treated as digital silence
 )
 
-var upgraderAudio = websocket.Upgrader{
-	CheckOrigin:       checkOrigin,
-	EnableCompression: false,
-}
-
 // AudioHub fans out 20 ms silence-gated PCM frames from a PulseAudio pipe-sink
 // FIFO to connected browser /ws/audio clients over a dedicated WebSocket.
 type AudioHub struct {
-	sampleRate uint16
-	channels   uint8
-	chunkBytes int
+	sampleRate   uint16
+	channels     uint8
+	chunkBytes   int
+	upgrader     websocket.Upgrader
+	allowSession func(sessionID string) bool
 
 	mu          sync.RWMutex
 	subscribers map[chan []byte]struct{}
 }
 
-func newAudioHub(sampleRate int, channels int) *AudioHub {
+func newAudioHub(sampleRate int, channels int, checkOriginFn func(*http.Request) bool, allowSession func(string) bool) *AudioHub {
 	if sampleRate < 8000 || sampleRate > 65535 {
 		sampleRate = 48000
 	}
 	if channels < 1 || channels > 2 {
 		channels = 2
 	}
+	if checkOriginFn == nil {
+		checkOriginFn = func(r *http.Request) bool { return checkOriginFor(r, nil) }
+	}
+	if allowSession == nil {
+		allowSession = func(string) bool { return true }
+	}
 	chunkBytes := (sampleRate * audioFrameMs / 1000) * channels * 2
 	return &AudioHub{
-		sampleRate:  uint16(sampleRate),
-		channels:    uint8(channels),
-		chunkBytes:  chunkBytes,
-		subscribers: make(map[chan []byte]struct{}),
+		sampleRate:   uint16(sampleRate),
+		channels:     uint8(channels),
+		chunkBytes:   chunkBytes,
+		upgrader:     websocket.Upgrader{CheckOrigin: checkOriginFn, EnableCompression: false},
+		allowSession: allowSession,
+		subscribers:  make(map[chan []byte]struct{}),
 	}
 }
 
@@ -172,18 +177,10 @@ func (a *AudioHub) RunFIFO(ctx context.Context, fifoPath string) {
 }
 
 func (a *AudioHub) HandleWS(w http.ResponseWriter, r *http.Request) {
-	sessionID := readSessionCookie(r)
-	protoSID, selectedProto := readSessionProtocol(r)
-	if sessionID == "" {
-		sessionID = protoSID
-	}
+	sessionID, selectedProto := resolveRequestSession(r)
 
 	// Enforce same session ownership as /ws so another browser cannot eavesdrop on audio
-	hub.mu.RLock()
-	owner := hub.ownerSessionID
-	hasActive := len(hub.browserConns) > 0
-	hub.mu.RUnlock()
-	if owner != "" && hasActive && sessionID != owner {
+	if !a.allowSession(sessionID) {
 		http.Error(w, "session owned by another browser", http.StatusForbidden)
 		return
 	}
@@ -192,7 +189,7 @@ func (a *AudioHub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	if selectedProto != "" {
 		respHeader = http.Header{"Sec-WebSocket-Protocol": []string{selectedProto}}
 	}
-	ws, err := upgraderAudio.Upgrade(w, r, respHeader)
+	ws, err := a.upgrader.Upgrade(w, r, respHeader)
 	if err != nil {
 		log.Printf("[Audio] WS upgrade error: %v", err)
 		return

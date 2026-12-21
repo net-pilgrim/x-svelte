@@ -4,7 +4,14 @@
   import { KEYBOARD_LAYOUTS } from '../x11/keysyms';
   import type { X11Window } from '../x11/types';
   import Display, { type PrintJobSummary, type X11WindowSummary } from './Display.svelte';
+  import AppDrawer from './AppDrawer.svelte';
+  import LogsDrawer from './LogsDrawer.svelte';
+  import FilesDrawer from './FilesDrawer.svelte';
+  import ClipboardDrawer from './ClipboardDrawer.svelte';
+  import ContextMenu, { type ContextMenuItem } from './ContextMenu.svelte';
   import { loadWMConfig, defaultWMConfig, type WMConfig } from '../config/wm-config';
+  import { resolveApiUrl, formatBytes, isImageIcon } from '../lib/ui';
+  import { uploadSharedFiles } from '../lib/files-api';
   import svelteIcon from '../assets/svelte.svg';
 
   interface Props {
@@ -62,168 +69,46 @@
   let showHarness = $state(false);
   let showContextMenu = $state(false);
   let contextMenuPos = $state({ x: 0, y: 0 });
-  let customCmd = $state('');
   let launchStatus = $state<string | null>(null);
   let desktopEl = $state<HTMLElement | null>(null);
   let displayRef = $state<ReturnType<typeof Display> | null>(null);
+  let filesDrawerRef = $state<ReturnType<typeof FilesDrawer> | null>(null);
   let showClipboard = $state(false);
   let clipboardToast = $state<string | null>(null);
   let audioMuted = $state(false);
 
-  interface SharedFileEntry {
-    name: string;
-    path: string;
-    size: number;
-    is_dir: boolean;
-    mod_time: number;
-  }
-
   let showFiles = $state(false);
   let filesPath = $state('');
-  let fileEntries = $state<SharedFileEntry[]>([]);
-  let filesLoading = $state(false);
+  let fileCount = $state(0);
   let uploadingFiles = $state(false);
   let isDragOverFiles = $state(false);
-  let fileInputEl = $state<HTMLInputElement | null>(null);
 
   function apiUrl(path: string): string {
-    const base = apiBase.replace(/\/+$/, '');
-    return base ? `${base}${path}` : path;
+    return resolveApiUrl(apiBase, path);
   }
 
   function resolveBrandIcon(): string {
     return brandIcon || svelteIcon;
   }
 
-  async function loadFiles(subPath = filesPath) {
-    filesLoading = true;
-    try {
-      const q = subPath ? `?path=${encodeURIComponent(subPath)}` : '';
-      const res = await fetch(apiUrl(`/api/files${q}`), { credentials: 'same-origin' });
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      filesPath = data.path || '';
-      fileEntries = data.entries || [];
-    } catch (err) {
-      showToast(`Could not load files: ${err}`);
-    } finally {
-      filesLoading = false;
-    }
-  }
-
   async function uploadFileList(list: FileList | File[]) {
-    const items = Array.from(list);
-    if (items.length === 0) return;
+    if (list.length === 0) return;
     uploadingFiles = true;
     try {
-      const fd = new FormData();
-      for (const f of items) fd.append('files', f, f.name);
-      const q = filesPath ? `?path=${encodeURIComponent(filesPath)}` : '';
-      const res = await fetch(apiUrl(`/api/files/upload${q}`), {
-        method: 'POST',
-        body: fd,
-        credentials: 'same-origin',
-      });
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      const names: string[] = data.uploaded || [];
-      const targetLabel = filesPath ? `~/files/${filesPath}` : '~/files';
-      showToast(
-        names.length === 1
-          ? `Uploaded ${names[0]} to ${targetLabel}`
-          : `Uploaded ${names.length} files to ${targetLabel}`
-      );
-      if (showFiles) await loadFiles(filesPath);
+      const names = await uploadSharedFiles(apiBase, filesPath, list);
+      if (names.length > 0) {
+        const targetLabel = filesPath ? `~/files/${filesPath}` : '~/files';
+        showToast(
+          names.length === 1
+            ? `Uploaded ${names[0]} to ${targetLabel}`
+            : `Uploaded ${names.length} files to ${targetLabel}`
+        );
+        if (showFiles) await filesDrawerRef?.loadFiles(filesPath);
+      }
     } catch (err) {
       showToast(`Upload failed: ${err}`);
     } finally {
       uploadingFiles = false;
-    }
-  }
-
-  function downloadFile(entry: SharedFileEntry) {
-    const a = document.createElement('a');
-    a.href = apiUrl(`/api/files/download?path=${encodeURIComponent(entry.path)}`);
-    a.download = entry.name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-  }
-
-  async function deleteFile(entry: SharedFileEntry) {
-    try {
-      const res = await fetch(apiUrl(`/api/files?path=${encodeURIComponent(entry.path)}`), {
-        method: 'DELETE',
-        credentials: 'same-origin',
-      });
-      if (!res.ok) throw new Error(await res.text());
-      showToast(`Deleted ${entry.name}`);
-      await loadFiles(filesPath);
-    } catch (err) {
-      showToast(`Delete failed: ${err}`);
-    }
-  }
-
-  function goUpDirectory() {
-    const parts = filesPath.split('/').filter(Boolean);
-    parts.pop();
-    loadFiles(parts.join('/'));
-  }
-
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    const units = ['KB', 'MB', 'GB'];
-    let i = -1;
-    do {
-      bytes /= 1024;
-      i++;
-    } while (bytes >= 1024 && i < units.length - 1);
-    return `${bytes.toFixed(1)} ${units[i]}`;
-  }
-
-  async function pasteFromHost() {
-    try {
-      if (navigator.clipboard?.read) {
-        const items = await navigator.clipboard.read();
-        for (const item of items) {
-          if (item.types.includes('image/png')) {
-            const blob = await item.getType('image/png');
-            const buf = new Uint8Array(await blob.arrayBuffer());
-            server.setHostClipboardImage(buf);
-            showToast(`Synced PNG image (${formatBytes(buf.length)}) from host`);
-            return;
-          }
-          if (item.types.includes('text/plain')) {
-            const blob = await item.getType('text/plain');
-            const text = await blob.text();
-            if (text) {
-              server.setHostClipboardText(text);
-              showToast(`Synced ${text.length} characters from host`);
-              return;
-            }
-          }
-        }
-      }
-      if (navigator.clipboard?.readText) {
-        const text = await navigator.clipboard.readText();
-        if (text) {
-          server.setHostClipboardText(text);
-          showToast(`Synced ${text.length} characters from host`);
-        }
-      }
-    } catch {
-      showToast('Clipboard read access blocked by browser');
-    }
-  }
-
-  async function copyToHost() {
-    try {
-      if (server.clipboardText && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(server.clipboardText);
-        showToast('Copied to host clipboard!');
-      }
-    } catch {
-      showToast('Could not copy to host');
     }
   }
 
@@ -234,15 +119,7 @@
     }, 3000);
   }
 
-  interface DockApp {
-    id: string;
-    name: string;
-    icon: string;
-    desc?: string;
-    titlePattern?: RegExp;
-  }
-
-  let menuApps = $derived<DockApp[]>(
+  let menuApps = $derived<ContextMenuItem[]>(
     wmConfig.menu.map((item) => ({
       id: item.id,
       name: item.name,
@@ -252,7 +129,7 @@
     }))
   );
 
-  function isAppRunning(app: DockApp): boolean {
+  function isAppRunning(app: ContextMenuItem): boolean {
     if (!app.titlePattern) return false;
     for (const win of server.windows.values()) {
       if (win.mapped && app.titlePattern.test(win.title)) {
@@ -262,7 +139,7 @@
     return false;
   }
 
-  function handleDockClick(app: DockApp) {
+  function handleDockClick(app: ContextMenuItem) {
     if (app.titlePattern) {
       for (const win of server.windows.values()) {
         if (win.mapped && app.titlePattern.test(win.title)) {
@@ -401,10 +278,7 @@
 
   export function toggleFilesDrawer(open?: boolean) {
     showFiles = open ?? !showFiles;
-    if (showFiles) {
-      showClipboard = false;
-      void loadFiles(filesPath);
-    }
+    if (showFiles) showClipboard = false;
   }
 
   export function toggleClipboardDrawer(open?: boolean) {
@@ -422,14 +296,6 @@
     for (const app of suite) {
       await launchApp(app).catch(() => {});
       await new Promise((r) => setTimeout(r, 350));
-    }
-  }
-
-  function handleCustomLaunch(e: SubmitEvent) {
-    e.preventDefault();
-    if (customCmd.trim()) {
-      void launchApp(customCmd.trim()).catch(() => {});
-      customCmd = '';
     }
   }
 
@@ -491,7 +357,7 @@
           onclick={() => handleDockClick(app)}
           title="{app.name} ({app.id})"
         >
-          {#if app.icon && (app.icon.startsWith('/') || app.icon.startsWith('http') || app.icon.startsWith('data:') || app.icon.endsWith('.svg') || app.icon.endsWith('.png'))}
+          {#if isImageIcon(app.icon)}
             <img src={app.icon} class="wm-dock-svg-icon" alt="" />
           {:else}
             <span class="wm-dock-icon">{app.icon}</span>
@@ -530,8 +396,8 @@
       >
         <span class="wm-dock-icon">📁</span>
         <span class="wm-dock-label">Files</span>
-        {#if fileEntries.length > 0}
-          <span class="wm-dock-badge">{Math.min(fileEntries.length, 99)}</span>
+        {#if fileCount > 0}
+          <span class="wm-dock-badge">{Math.min(fileCount, 99)}</span>
         {/if}
       </button>
 
@@ -574,6 +440,50 @@
       </div>
     </div>
   </aside>
+{/snippet}
+
+{#snippet defaultEmptyCard()}
+  <div class="empty-card">
+    <div class="empty-icon">{wmConfig.initialPopup?.icon || '🧪'}</div>
+    <h2>{wmConfig.initialPopup?.title || 'X11 Test Harness & Application Suite'}</h2>
+    <p class="empty-desc">
+      {wmConfig.initialPopup?.description || 'X11 display server listening on DISPLAY=:10. Choose an application or launch the full sanity suite.'}
+    </p>
+    <div class="launch-suggestions">
+      <div class="suggested-buttons">
+        {#if wmConfig.initialPopup?.suggestedApps && wmConfig.initialPopup.suggestedApps.length > 0}
+          {#each wmConfig.initialPopup.suggestedApps as sugg}
+            <button
+              class="btn-hero"
+              class:primary={sugg.primary}
+              onclick={() => sugg.isSuite ? runSanitySuite() : void launchApp(sugg.id).catch(() => {})}
+            >
+              {sugg.name}
+            </button>
+          {/each}
+        {:else}
+          <button class="btn-hero primary" onclick={runSanitySuite}>
+            🚀 Run Sanity Suite (5 Apps)
+          </button>
+          <button class="btn-hero" onclick={() => void launchApp('xterm').catch(() => {})}>
+            📟 xterm
+          </button>
+          <button class="btn-hero" onclick={() => void launchApp('xgc').catch(() => {})}>
+            🎨 xgc
+          </button>
+        {/if}
+        <button class="btn-hero" onclick={() => (showHarness = true)}>
+          🧪 Browse All Apps
+        </button>
+      </div>
+    </div>
+    {#if wmConfig.initialPopup?.hint}
+      <div class="terminal-hint">
+        <span>CLI Test Harness Script:</span>
+        <code>{wmConfig.initialPopup.hint}</code>
+      </div>
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet defaultTaskbar()}
@@ -738,277 +648,47 @@
             {@render emptyState()}
           {:else if customElementSlots}
             <svelte:element this={'slot'} name="empty-state">
-              <div class="empty-card">
-                <div class="empty-icon">{wmConfig.initialPopup?.icon || '🧪'}</div>
-                <h2>{wmConfig.initialPopup?.title || 'X11 Test Harness & Application Suite'}</h2>
-                <p class="empty-desc">
-                  {wmConfig.initialPopup?.description || 'X11 display server listening on DISPLAY=:10. Choose an application or launch the full sanity suite.'}
-                </p>
-                <div class="launch-suggestions">
-                  <div class="suggested-buttons">
-                    {#if wmConfig.initialPopup?.suggestedApps && wmConfig.initialPopup.suggestedApps.length > 0}
-                      {#each wmConfig.initialPopup.suggestedApps as sugg}
-                        <button
-                          class="btn-hero"
-                          class:primary={sugg.primary}
-                          onclick={() => sugg.isSuite ? runSanitySuite() : void launchApp(sugg.id).catch(() => {})}
-                        >
-                          {sugg.name}
-                        </button>
-                      {/each}
-                    {:else}
-                      <button class="btn-hero primary" onclick={runSanitySuite}>
-                        🚀 Run Sanity Suite (5 Apps)
-                      </button>
-                      <button class="btn-hero" onclick={() => void launchApp('xterm').catch(() => {})}>
-                        📟 xterm
-                      </button>
-                      <button class="btn-hero" onclick={() => void launchApp('xgc').catch(() => {})}>
-                        🎨 xgc
-                      </button>
-                    {/if}
-                    <button class="btn-hero" onclick={() => (showHarness = true)}>
-                      🧪 Browse All Apps
-                    </button>
-                  </div>
-                </div>
-                {#if wmConfig.initialPopup?.hint}
-                  <div class="terminal-hint">
-                    <span>CLI Test Harness Script:</span>
-                    <code>{wmConfig.initialPopup.hint}</code>
-                  </div>
-                {/if}
-              </div>
+              {@render defaultEmptyCard()}
             </svelte:element>
           {:else}
-            <div class="empty-card">
-              <div class="empty-icon">{wmConfig.initialPopup?.icon || '🧪'}</div>
-              <h2>{wmConfig.initialPopup?.title || 'X11 Test Harness & Application Suite'}</h2>
-              <p class="empty-desc">
-                {wmConfig.initialPopup?.description || 'X11 display server listening on DISPLAY=:10. Choose an application or launch the full sanity suite.'}
-              </p>
-              <div class="launch-suggestions">
-                <div class="suggested-buttons">
-                  {#if wmConfig.initialPopup?.suggestedApps && wmConfig.initialPopup.suggestedApps.length > 0}
-                    {#each wmConfig.initialPopup.suggestedApps as sugg}
-                      <button
-                        class="btn-hero"
-                        class:primary={sugg.primary}
-                        onclick={() => sugg.isSuite ? runSanitySuite() : void launchApp(sugg.id).catch(() => {})}
-                      >
-                        {sugg.name}
-                      </button>
-                    {/each}
-                  {:else}
-                    <button class="btn-hero primary" onclick={runSanitySuite}>
-                      🚀 Run Sanity Suite (5 Apps)
-                    </button>
-                    <button class="btn-hero" onclick={() => void launchApp('xterm').catch(() => {})}>
-                      📟 xterm
-                    </button>
-                    <button class="btn-hero" onclick={() => void launchApp('xgc').catch(() => {})}>
-                      🎨 xgc
-                    </button>
-                  {/if}
-                  <button class="btn-hero" onclick={() => (showHarness = true)}>
-                    🧪 Browse All Apps
-                  </button>
-                </div>
-              </div>
-              {#if wmConfig.initialPopup?.hint}
-                <div class="terminal-hint">
-                  <span>CLI Test Harness Script:</span>
-                  <code>{wmConfig.initialPopup.hint}</code>
-                </div>
-              {/if}
-            </div>
+            {@render defaultEmptyCard()}
           {/if}
         </div>
       {/if}
     </Display>
 
-    <!-- App Test Harness Drawer -->
-  {#if showHarness}
-    <aside class="harness-drawer" part="drawer">
-      <div class="harness-header">
-        <div class="harness-title-group">
-          <img src={resolveBrandIcon()} class="harness-title-icon" alt="" />
-          <span class="harness-title">{brandTitle}</span>
-          <span class="harness-badge">{wmConfig.allApplications.reduce((acc, c) => acc + c.apps.length, 0)} apps</span>
-        </div>
-        <div class="harness-header-actions">
-          <button class="btn-action btn-suite" onclick={runSanitySuite} title="Launch xlogo, xclock, xeyes, xcalc, xterm simultaneously">
-            🚀 Suite
-          </button>
-          <button class="btn-action btn-kill" onclick={() => void killAllApps().catch(() => {})} title="Kill all launched applications">
-            🛑 Kill
-          </button>
-          <button class="btn-close-harness" onclick={() => (showHarness = false)}>✕</button>
-        </div>
-      </div>
-      <form class="harness-custom-form" onsubmit={handleCustomLaunch}>
-        <input
-          type="text"
-          placeholder="Run custom command (e.g. xcalc)"
-          bind:value={customCmd}
-          class="input-custom-harness"
-        />
-        <button type="submit" class="btn-custom-run">Run</button>
-      </form>
-      <div class="harness-body">
-        {#each wmConfig.allApplications as cat}
-          <div class="harness-category">
-            <h4 class="category-title">{cat.icon} {cat.name}</h4>
-            <div class="category-grid">
-              {#each cat.apps as app}
-                <button class="app-tile" onclick={() => void launchApp(app.id).catch(() => {})}>
-                  {#if app.icon && (app.icon.startsWith('/') || app.icon.startsWith('http') || app.icon.startsWith('data:') || app.icon.endsWith('.svg') || app.icon.endsWith('.png'))}
-                    <img src={app.icon} class="tile-svg-icon" alt="" />
-                  {:else}
-                    <span class="tile-icon">{app.icon}</span>
-                  {/if}
-                  <div class="tile-content">
-                    <span class="tile-name">{app.name}</span>
-                    <span class="tile-desc">{app.desc}</span>
-                  </div>
-                </button>
-              {/each}
-            </div>
-          </div>
-        {/each}
-      </div>
-    </aside>
-  {/if}
+    {#if showHarness}
+      <AppDrawer
+        {brandTitle}
+        brandIcon={resolveBrandIcon()}
+        categories={wmConfig.allApplications}
+        onlaunch={(app) => void launchApp(app).catch(() => {})}
+        onsuite={runSanitySuite}
+        onkillall={() => void killAllApps().catch(() => {})}
+        onclose={() => (showHarness = false)}
+      />
+    {/if}
 
-  <!-- Protocol Log Drawer -->
-  {#if showLogs}
-    <aside class="log-drawer">
-      <div class="log-header">
-        <span>X11 Protocol Wire Activity</span>
-        <button class="btn-close-log" onclick={() => (showLogs = false)}>✕</button>
-      </div>
-      <div class="log-body">
-        {#each server.logEntries.slice().reverse() as log (log.id)}
-          <div class="log-row {log.type}">
-            <span class="log-time">{log.time}</span>
-            <span class="log-msg">{log.msg}</span>
-          </div>
-        {/each}
-      </div>
-    </aside>
-  {/if}
+    {#if showLogs}
+      <LogsDrawer entries={server.logEntries} onclose={() => (showLogs = false)} />
+    {/if}
 
-  <!-- File Transfer Drawer -->
-  {#if showFiles}
-    <aside class="files-drawer">
-      <div class="clipboard-header">
-        <div class="clipboard-header-title">
-          <span>📁 Shared Files</span>
-          <span class="clipboard-len">~/files{filesPath ? '/' + filesPath : ''}</span>
-        </div>
-        <div class="files-header-actions">
-          {#if filesPath}
-            <button class="btn-icon-sm" onclick={goUpDirectory} title="Up one folder">↑</button>
-          {/if}
-          <button class="btn-icon-sm" onclick={() => loadFiles(filesPath)} title="Refresh">↻</button>
-          <button class="btn-close-clipboard" onclick={() => (showFiles = false)}>✕</button>
-        </div>
-      </div>
-      <div class="clipboard-body">
-        <p class="clipboard-hint">
-          Drop files anywhere on the desktop or upload below. Accessible to Linux apps at <code>~/files</code> and Wine apps in <code>My Documents</code>.
-        </p>
-        <input
-          type="file"
-          multiple
-          class="hidden-file-input"
-          bind:this={fileInputEl}
-          onchange={(e) => {
-            const input = e.currentTarget as HTMLInputElement;
-            if (input.files) uploadFileList(input.files);
-            input.value = '';
-          }}
-        />
-        <div class="clipboard-actions">
-          <button
-            class="clip-action-btn primary"
-            onclick={() => fileInputEl?.click()}
-            disabled={uploadingFiles}
-          >
-            {uploadingFiles ? '⏳ Uploading...' : '📤 Upload Files'}
-          </button>
-        </div>
-        <div class="files-list">
-          {#if filesLoading}
-            <div class="files-empty">Loading...</div>
-          {:else if fileEntries.length === 0}
-            <div class="files-empty">No files yet. Upload a file or save one from an app.</div>
-          {:else}
-            {#each fileEntries as entry (entry.path)}
-              <div class="file-row">
-                {#if entry.is_dir}
-                  <button class="file-name-btn" onclick={() => loadFiles(entry.path)}>
-                    <span>📂</span>
-                    <span class="file-name">{entry.name}</span>
-                  </button>
-                  <span class="file-size">folder</span>
-                {:else}
-                  <span class="file-label">
-                    <span>📄</span>
-                    <span class="file-name" title={entry.name}>{entry.name}</span>
-                  </span>
-                  <span class="file-size">{formatBytes(entry.size)}</span>
-                  <div class="file-row-actions">
-                    <button class="btn-icon-sm" onclick={() => downloadFile(entry)} title="Download">⬇</button>
-                    <button class="btn-icon-sm danger" onclick={() => deleteFile(entry)} title="Delete">🗑</button>
-                  </div>
-                {/if}
-              </div>
-            {/each}
-          {/if}
-        </div>
-      </div>
-    </aside>
-  {/if}
+    {#if showFiles}
+      <FilesDrawer
+        bind:this={filesDrawerRef}
+        {apiBase}
+        {filesPath}
+        uploading={uploadingFiles}
+        onpathchange={(p) => (filesPath = p)}
+        oncountchange={(n) => (fileCount = n)}
+        ontoast={showToast}
+        onclose={() => (showFiles = false)}
+      />
+    {/if}
 
-  <!-- Clipboard Manager Drawer -->
-  {#if showClipboard}
-    <aside class="clipboard-drawer">
-      <div class="clipboard-header">
-        <div class="clipboard-header-title">
-          <span>📋 Bidirectional Clipboard</span>
-          <span class="clipboard-len">{server.clipboardText ? server.clipboardText.length + ' chars' : 'Empty'}</span>
-        </div>
-        <button class="btn-close-clipboard" onclick={() => (showClipboard = false)}>✕</button>
-      </div>
-      <div class="clipboard-body">
-        <p class="clipboard-hint">
-          Bidirectional text & PNG sync (supports large INCR payloads). Copy in X11/Wine apps or paste from host.
-        </p>
-        {#if server.clipboardImageUrl}
-          <img src={server.clipboardImageUrl} alt="Clipboard PNG preview" class="clipboard-img-preview" />
-        {/if}
-        <textarea
-          class="clipboard-textarea"
-          bind:value={server.clipboardText}
-          oninput={(e) => server.setHostClipboardText((e.target as HTMLTextAreaElement).value)}
-          placeholder="Clipboard is empty. Copy text in any X11/Wine app or paste host text here..."
-          rows="5"
-        ></textarea>
-        <div class="clipboard-actions">
-          <button class="clip-action-btn primary" onclick={pasteFromHost}>
-            📥 Paste from Host
-          </button>
-          <button class="clip-action-btn" onclick={copyToHost} disabled={!server.clipboardText}>
-            📤 Copy to Host
-          </button>
-          <button class="clip-action-btn danger" onclick={() => server.setHostClipboardText('')} disabled={!server.clipboardText}>
-            🧹 Clear
-          </button>
-        </div>
-      </div>
-    </aside>
-  {/if}
+    {#if showClipboard}
+      <ClipboardDrawer {server} ontoast={showToast} onclose={() => (showClipboard = false)} />
+    {/if}
 
     <!-- Toast Notification -->
     {#if clipboardToast}
@@ -1036,65 +716,29 @@
 
   <!-- Desktop Context Menu (WindowMaker Root Menu) -->
   {#if showContextMenu}
-    <div
-      class="wm-context-menu"
-      style="left: {contextMenuPos.x}px; top: {contextMenuPos.y}px;"
-    >
-      <div class="wm-context-header">❖ Applications Menu</div>
-      <div class="wm-context-items">
-        {#each menuApps as item}
-          <button
-            class="wm-context-item"
-            onclick={() => {
-              showContextMenu = false;
-              handleDockClick(item);
-            }}
-          >
-            {#if item.icon && (item.icon.startsWith('/') || item.icon.startsWith('http') || item.icon.startsWith('data:') || item.icon.endsWith('.svg') || item.icon.endsWith('.png'))}
-              <img src={item.icon} class="context-svg-icon" alt="" />
-            {:else}
-              <span class="context-icon">{item.icon}</span>
-            {/if}
-            <span class="context-label">{item.name}</span>
-            {#if isAppRunning(item)}
-              <span class="context-running-dot">●</span>
-            {/if}
-          </button>
-        {/each}
-        <div class="wm-context-divider"></div>
-        <button
-          class="wm-context-item"
-          onclick={() => {
-            showContextMenu = false;
-            showHarness = true;
-          }}
-        >
-          <img src={resolveBrandIcon()} class="context-svg-icon" alt="" />
-          <span class="context-label">All Applications...</span>
-        </button>
-        <button
-          class="wm-context-item"
-          onclick={() => {
-            showContextMenu = false;
-            runSanitySuite();
-          }}
-        >
-          <span class="context-icon">🚀</span>
-          <span class="context-label">Run Sanity Suite</span>
-        </button>
-        <div class="wm-context-divider"></div>
-        <button
-          class="wm-context-item danger"
-          onclick={() => {
-            showContextMenu = false;
-            void killAllApps().catch(() => {});
-          }}
-        >
-          <span class="context-icon">🛑</span>
-          <span class="context-label">Terminate All Apps</span>
-        </button>
-      </div>
-    </div>
+    <ContextMenu
+      x={contextMenuPos.x}
+      y={contextMenuPos.y}
+      items={menuApps}
+      brandIcon={resolveBrandIcon()}
+      isRunning={isAppRunning}
+      onselect={(item) => {
+        showContextMenu = false;
+        handleDockClick(item);
+      }}
+      onopenall={() => {
+        showContextMenu = false;
+        showHarness = true;
+      }}
+      onsuite={() => {
+        showContextMenu = false;
+        void runSanitySuite();
+      }}
+      onkillall={() => {
+        showContextMenu = false;
+        void killAllApps().catch(() => {});
+      }}
+    />
   {/if}
 </div>
 
@@ -1242,37 +886,6 @@
     filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
   }
 
-  .tile-svg-icon {
-    width: 24px;
-    height: 24px;
-    display: block;
-    object-fit: contain;
-    flex-shrink: 0;
-  }
-
-  .context-svg-icon {
-    width: 16px;
-    height: 16px;
-    display: block;
-    object-fit: contain;
-    flex-shrink: 0;
-  }
-
-  .harness-title-icon {
-    width: 17px;
-    height: 20px;
-    display: block;
-    object-fit: contain;
-  }
-
-  .context-svg-icon {
-    width: 14px;
-    height: 16px;
-    display: block;
-    object-fit: contain;
-    margin-right: 2px;
-  }
-
   .wm-dock-label {
     font-size: 8px;
     font-weight: 700;
@@ -1328,45 +941,6 @@
   .wm-status-pip.connected {
     background: #a6e3a1;
     box-shadow: 0 0 5px #a6e3a1;
-  }
-
-  /* Custom runner inside harness */
-  .harness-custom-form {
-    display: flex;
-    gap: 6px;
-    padding: 8px 14px;
-    background: rgba(0, 0, 0, 0.25);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-  }
-
-  .input-custom-harness {
-    flex: 1;
-    background: #181920;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 4px;
-    padding: 5px 8px;
-    font-size: 12px;
-    color: #cdd6f4;
-    outline: none;
-  }
-
-  .input-custom-harness:focus {
-    border-color: #89b4fa;
-  }
-
-  .btn-custom-run {
-    background: #89b4fa;
-    color: #11111b;
-    border: none;
-    border-radius: 4px;
-    padding: 5px 12px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .btn-custom-run:hover {
-    background: #b4befe;
   }
 
   .launch-toast {
@@ -1512,203 +1086,6 @@
     transform: translateY(-2px);
   }
 
-  /* App Test Harness Drawer with Translucent Background */
-  .harness-drawer {
-    position: absolute;
-    top: 0;
-    left: 0;
-    bottom: 0;
-    width: 440px;
-    max-width: 100%;
-    background: var(--xs-drawer-bg, rgba(20, 22, 28, 0.80));
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    border-right: 1px solid rgba(255, 255, 255, 0.12);
-    box-shadow: 10px 0 30px rgba(0, 0, 0, 0.6);
-    display: flex;
-    flex-direction: column;
-    z-index: 8500;
-    overflow: hidden;
-  }
-
-  .harness-header {
-    padding: 12px 14px;
-    background: rgba(30, 30, 46, 0.75);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .harness-title-group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .harness-title {
-    font-size: 13px;
-    font-weight: 700;
-    color: #cdd6f4;
-  }
-
-  .harness-badge {
-    font-size: 11px;
-    background: rgba(137, 180, 250, 0.15);
-    color: #89b4fa;
-    padding: 2px 6px;
-    border-radius: 8px;
-    font-weight: 600;
-  }
-
-  .harness-header-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .btn-action {
-    padding: 4px 9px;
-    font-size: 11px;
-    font-weight: 600;
-    border-radius: 5px;
-    cursor: pointer;
-    border: 1px solid transparent;
-    transition: all 0.12s;
-  }
-
-  .btn-suite {
-    background: rgba(166, 227, 161, 0.2);
-    border-color: rgba(166, 227, 161, 0.4);
-    color: #a6e3a1;
-  }
-
-  .btn-suite:hover {
-    background: rgba(166, 227, 161, 0.35);
-    color: #fff;
-  }
-
-  .btn-kill {
-    background: rgba(243, 139, 168, 0.2);
-    border-color: rgba(243, 139, 168, 0.4);
-    color: #f38ba8;
-  }
-
-  .btn-kill:hover {
-    background: rgba(243, 139, 168, 0.35);
-    color: #fff;
-  }
-
-  .btn-close-harness {
-    background: transparent;
-    border: none;
-    color: #6c7086;
-    cursor: pointer;
-    font-size: 14px;
-    padding: 4px;
-  }
-
-  .btn-close-harness:hover {
-    color: #cdd6f4;
-  }
-
-  .harness-body {
-    flex: 1;
-    overflow-y: auto;
-    padding: 12px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .harness-category {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .category-title {
-    font-size: 12px;
-    font-weight: 600;
-    color: #a6adc8;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    margin: 0;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .category-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-    gap: 8px;
-  }
-
-  .app-tile {
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    border-radius: 8px;
-    padding: 8px 10px;
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    cursor: pointer;
-    text-align: left;
-    transition: all 0.12s;
-  }
-
-  .app-tile:hover {
-    background: rgba(255, 255, 255, 0.08);
-    border-color: rgba(137, 180, 250, 0.35);
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
-  }
-
-  .tile-icon {
-    font-size: 20px;
-    line-height: 1;
-    margin-top: 2px;
-  }
-
-  .tile-content {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    overflow: hidden;
-  }
-
-  .tile-name {
-    font-size: 12px;
-    font-weight: 600;
-    color: #cdd6f4;
-  }
-
-  .tile-desc {
-    font-size: 10px;
-    color: #6c7086;
-    line-height: 1.3;
-  }
-
-  .btn-toggle-log {
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: #a6adc8;
-    padding: 5px 12px;
-    border-radius: 6px;
-    font-size: 12px;
-    cursor: pointer;
-    transition: all 0.15s;
-  }
-
-  .btn-toggle-log:hover, .btn-toggle-log.active {
-    background: #313244;
-    color: #cdd6f4;
-  }
-
   .desktop-workspace {
     grid-area: workspace;
     position: relative;
@@ -1758,14 +1135,6 @@
     line-height: 1.5;
   }
 
-  .code-pill {
-    background: #313244;
-    padding: 2px 6px;
-    border-radius: 4px;
-    font-family: monospace;
-    color: #89b4fa;
-  }
-
   .suggested-buttons {
     display: flex;
     gap: 12px;
@@ -1809,76 +1178,6 @@
     font-family: monospace;
     color: #a6e3a1;
   }
-
-  /* Log Drawer with Translucent Background */
-  .log-drawer {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    width: 500px;
-    max-width: 100%;
-    height: 320px;
-    background: rgba(17, 18, 22, 0.80);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border-top: 1px solid rgba(255, 255, 255, 0.1);
-    border-right: 1px solid rgba(255, 255, 255, 0.1);
-    border-top-right-radius: 8px;
-    display: flex;
-    flex-direction: column;
-    z-index: 8600;
-  }
-
-  .log-header {
-    height: 32px;
-    padding: 0 12px;
-    background: rgba(24, 25, 30, 0.75);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border-top-right-radius: 8px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 12px;
-    font-weight: 600;
-  }
-
-  .btn-close-log {
-    background: transparent;
-    border: none;
-    color: #6c7086;
-    cursor: pointer;
-    font-size: 14px;
-  }
-
-  .btn-close-log:hover {
-    color: #cdd6f4;
-  }
-
-  .log-body {
-    flex: 1;
-    overflow-y: auto;
-    padding: 8px;
-    font-family: monospace;
-    font-size: 11px;
-    line-height: 1.4;
-  }
-
-  .log-row {
-    display: flex;
-    gap: 8px;
-    padding: 2px 0;
-  }
-
-  .log-time {
-    color: #6c7086;
-  }
-
-  .log-row.x11 .log-msg { color: #89b4fa; }
-  .log-row.info .log-msg { color: #a6e3a1; }
-  .log-row.warn .log-msg { color: #f9e2af; }
-  .log-row.error .log-msg { color: #f38ba8; }
 
   /* Bottom Taskbar with Translucent Background */
   .desktop-taskbar {
@@ -1952,342 +1251,7 @@
     font-weight: 500;
   }
 
-  /* Desktop Context Menu (WindowMaker Root Menu) */
-  .wm-context-menu {
-    position: absolute;
-    z-index: 9999;
-    min-width: 200px;
-    background: rgba(24, 25, 32, 0.85);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 8px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
-    overflow: hidden;
-    user-select: none;
-    box-sizing: border-box;
-  }
-
-  .wm-context-header {
-    padding: 8px 12px;
-    background: rgba(30, 30, 46, 0.9);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    color: #89b4fa;
-  }
-
-  .wm-context-items {
-    padding: 4px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .wm-context-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    background: transparent;
-    border: none;
-    border-radius: 5px;
-    color: #cdd6f4;
-    font-size: 12px;
-    cursor: pointer;
-    text-align: left;
-    transition: background 0.1s;
-    width: 100%;
-    box-sizing: border-box;
-  }
-
-  .wm-context-item:hover {
-    background: rgba(137, 180, 250, 0.18);
-    color: #fff;
-  }
-
-  .wm-context-item.danger:hover {
-    background: rgba(243, 139, 168, 0.2);
-    color: #f38ba8;
-  }
-
-  .context-icon {
-    font-size: 14px;
-    width: 18px;
-    text-align: center;
-  }
-
-  .context-label {
-    flex: 1;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .context-running-dot {
-    font-size: 8px;
-    color: #a6e3a1;
-  }
-
-  .wm-context-divider {
-    height: 1px;
-    background: rgba(255, 255, 255, 0.08);
-    margin: 3px 0;
-  }
-
-  /* Clipboard Drawer */
-  .clipboard-drawer {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    width: 440px;
-    max-width: 100%;
-    background: rgba(17, 18, 22, 0.85);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border-top: 1px solid rgba(255, 255, 255, 0.12);
-    border-right: 1px solid rgba(255, 255, 255, 0.12);
-    border-top-right-radius: 8px;
-    display: flex;
-    flex-direction: column;
-    z-index: 8700;
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
-  }
-
-  .clipboard-header {
-    height: 36px;
-    padding: 0 12px;
-    background: rgba(24, 25, 30, 0.85);
-    border-top-right-radius: 8px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .clipboard-header-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    font-weight: 600;
-    color: #cdd6f4;
-  }
-
-  .clipboard-len {
-    font-size: 10px;
-    color: #89b4fa;
-    background: rgba(137, 180, 250, 0.15);
-    padding: 1px 6px;
-    border-radius: 10px;
-  }
-
-  .btn-close-clipboard {
-    background: transparent;
-    border: none;
-    color: #6c7086;
-    font-size: 12px;
-    cursor: pointer;
-    padding: 4px;
-    border-radius: 4px;
-    transition: all 0.15s;
-  }
-
-  .btn-close-clipboard:hover {
-    color: #f38ba8;
-    background: rgba(243, 139, 168, 0.15);
-  }
-
-  .clipboard-body {
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .clipboard-hint {
-    margin: 0;
-    font-size: 11px;
-    color: #a6adc8;
-    line-height: 1.4;
-  }
-
-  .clipboard-img-preview {
-    max-width: 100%;
-    max-height: 120px;
-    object-fit: contain;
-    border-radius: 6px;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    background: rgba(0, 0, 0, 0.35);
-  }
-
-  .clipboard-textarea {
-    width: 100%;
-    box-sizing: border-box;
-    background: rgba(0, 0, 0, 0.35);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 6px;
-    color: #cdd6f4;
-    font-family: 'JetBrains Mono', 'Fira Code', monospace;
-    font-size: 12px;
-    padding: 8px;
-    resize: vertical;
-    outline: none;
-    transition: border-color 0.15s;
-  }
-
-  .clipboard-textarea:focus {
-    border-color: #89b4fa;
-  }
-
-  .clipboard-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .clip-action-btn {
-    padding: 6px 12px;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: #cdd6f4;
-    border-radius: 5px;
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.15s;
-  }
-
-  .clip-action-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.15);
-    color: #fff;
-  }
-
-  .clip-action-btn:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-  }
-
-  /* File Transfer Drawer & Drop Overlay */
-  .files-drawer {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    width: 460px;
-    max-width: 100%;
-    max-height: 440px;
-    background: rgba(17, 18, 22, 0.88);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border-top: 1px solid rgba(255, 255, 255, 0.12);
-    border-right: 1px solid rgba(255, 255, 255, 0.12);
-    border-top-right-radius: 8px;
-    display: flex;
-    flex-direction: column;
-    z-index: 8700;
-    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
-  }
-
-  .files-header-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .hidden-file-input {
-    display: none;
-  }
-
-  .files-list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    max-height: 260px;
-    overflow-y: auto;
-  }
-
-  .files-empty {
-    font-size: 11px;
-    color: #6c7086;
-    padding: 16px 8px;
-    text-align: center;
-  }
-
-  .file-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
-    border-radius: 5px;
-    background: rgba(255, 255, 255, 0.04);
-    font-size: 12px;
-    color: #cdd6f4;
-  }
-
-  .file-row:hover {
-    background: rgba(255, 255, 255, 0.08);
-  }
-
-  .file-name-btn,
-  .file-label {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    background: transparent;
-    border: none;
-    color: inherit;
-    font: inherit;
-    padding: 0;
-    text-align: left;
-  }
-
-  .file-name-btn {
-    cursor: pointer;
-    color: #89b4fa;
-  }
-
-  .file-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .file-size {
-    font-size: 10px;
-    color: #a6adc8;
-    white-space: nowrap;
-  }
-
-  .file-row-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .btn-icon-sm {
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    color: #cdd6f4;
-    border-radius: 4px;
-    font-size: 11px;
-    padding: 2px 6px;
-    cursor: pointer;
-  }
-
-  .btn-icon-sm:hover {
-    background: rgba(255, 255, 255, 0.16);
-    color: #fff;
-  }
-
-  .btn-icon-sm.danger:hover {
-    background: rgba(243, 139, 168, 0.2);
-    color: #f38ba8;
-  }
-
+  /* Drag-and-Drop Upload Overlay */
   .drop-overlay {
     position: absolute;
     inset: 0;
@@ -2318,28 +1282,6 @@
 
   .drop-overlay-text {
     font-size: 13px;
-  }
-
-  .clip-action-btn.primary {
-    background: rgba(137, 180, 250, 0.2);
-    border-color: rgba(137, 180, 250, 0.4);
-    color: #89b4fa;
-  }
-
-  .clip-action-btn.primary:hover:not(:disabled) {
-    background: #89b4fa;
-    color: #11111b;
-  }
-
-  .clip-action-btn.danger {
-    color: #f38ba8;
-    background: rgba(243, 139, 168, 0.1);
-    border-color: rgba(243, 139, 168, 0.2);
-  }
-
-  .clip-action-btn.danger:hover:not(:disabled) {
-    background: #f38ba8;
-    color: #11111b;
   }
 
   /* Toast Notification */

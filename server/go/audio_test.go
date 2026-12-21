@@ -13,11 +13,7 @@ import (
 )
 
 func TestAudioSilenceGateAndWebSocketStream(t *testing.T) {
-	origHub := hub
-	hub = newHub()
-	defer func() { hub = origHub }()
-
-	ah := newAudioHub(48000, 2)
+	ah := newAudioHub(48000, 2, nil, nil)
 	if ah.chunkBytes != 3840 {
 		t.Fatalf("expected 3840 bytes per 20ms stereo 48kHz frame, got %d", ah.chunkBytes)
 	}
@@ -91,4 +87,35 @@ func TestAudioSilenceGateAndWebSocketStream(t *testing.T) {
 	if binary.LittleEndian.Uint16(msg2[4:6]) != 0 {
 		t.Fatalf("expected hangover silent frame, got sample %d", binary.LittleEndian.Uint16(msg2[4:6]))
 	}
+}
+
+func TestAudioSessionOwnershipEnforced(t *testing.T) {
+	app := newBridgeApp(BridgeConfig{DisplayNum: 10, AudioRate: 48000, AudioChannels: 2})
+	srv := httptest.NewServer(app.Handler())
+	defer srv.Close()
+
+	ownerSID := strings.Repeat("c3", 32)
+	foreignSID := strings.Repeat("d4", 32)
+	headers := http.Header{"Origin": []string{srv.URL}}
+
+	// Owner connects to /ws
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	ownerWS, _, err := (&websocket.Dialer{Subprotocols: []string{wsSessionProtocolPrefix + ownerSID}}).Dial(wsURL, headers)
+	if err != nil {
+		t.Fatalf("owner /ws dial failed: %v", err)
+	}
+	defer ownerWS.Close()
+
+	// Foreign session must get 403 on /ws/audio
+	audioURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/audio"
+	if _, resp, err := (&websocket.Dialer{Subprotocols: []string{wsSessionProtocolPrefix + foreignSID}}).Dial(audioURL, headers); err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign /ws/audio session, got err=%v resp=%v", err, resp)
+	}
+
+	// Owner session succeeds on /ws/audio
+	audioWS, _, err := (&websocket.Dialer{Subprotocols: []string{wsSessionProtocolPrefix + ownerSID}}).Dial(audioURL, headers)
+	if err != nil {
+		t.Fatalf("owner /ws/audio dial failed: %v", err)
+	}
+	_ = audioWS.Close()
 }

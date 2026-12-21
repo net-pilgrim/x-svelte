@@ -15,6 +15,7 @@
 
 <script lang="ts">
   import Display, { type PrintJobSummary, type X11WindowSummary } from '../components/Display.svelte';
+  import { parseBoolAttr } from '../lib/ui';
   import type { StoredHostSession, X11Server } from '../x11/server.svelte';
 
   interface Props {
@@ -36,15 +37,6 @@
   }: Props = $props();
 
   let displayRef = $state<ReturnType<typeof Display> | null>(null);
-
-  function toBool(value: boolean | string | undefined, fallback: boolean): boolean {
-    if (value === undefined || value === null) return fallback;
-    if (typeof value === 'boolean') return value;
-    const normalized = value.trim().toLowerCase();
-    if (normalized === '' || normalized === 'true' || normalized === '1') return true;
-    if (normalized === 'false' || normalized === '0') return false;
-    return fallback;
-  }
 
   function emit<T>(name: string, detail?: T) {
     $host()?.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true }));
@@ -99,10 +91,10 @@
   bind:this={displayRef}
   {wsUrl}
   {apiBase}
-  autoConnect={toBool(autoConnect, true)}
-  captureGlobalKeys={toBool(captureGlobalKeys, false)}
-  autoPrint={toBool(autoPrint, true)}
-  audio={toBool(audio, true)}
+  autoConnect={parseBoolAttr(autoConnect, true)}
+  captureGlobalKeys={parseBoolAttr(captureGlobalKeys, false)}
+  autoPrint={parseBoolAttr(autoPrint, true)}
+  audio={parseBoolAttr(audio, true)}
   onconnect={() => emit('x11-connect')}
   ondisconnect={() => emit('x11-disconnect')}
   onwindowschange={(windows) => emit('x11-windows', { windows })}

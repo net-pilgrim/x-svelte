@@ -3,7 +3,8 @@
   import { X11Server, type StoredHostSession } from '../x11/server.svelte';
   import { X11AudioClient, deriveAudioWsUrl } from '../x11/audio';
   import type { X11Window } from '../x11/types';
-  import Window from './Window.svelte';
+  import { resolveApiUrl, formatBytes } from '../lib/ui';
+import Window from './Window.svelte';
 
   export interface X11WindowSummary {
     id: number;
@@ -93,24 +94,8 @@
   let activeEndpointKey = '';
   let connectGeneration = 0;
 
-  function normalizeBase(base: string): string {
-    return base.replace(/\/+$/, '');
-  }
-
   function apiUrl(path: string): string {
-    const base = normalizeBase(apiBase);
-    return base ? `${base}${path}` : path;
-  }
-
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    const units = ['KB', 'MB', 'GB'];
-    let i = -1;
-    do {
-      bytes /= 1024;
-      i++;
-    } while (bytes >= 1024 && i < units.length - 1);
-    return `${bytes.toFixed(1)} ${units[i]}`;
+    return resolveApiUrl(apiBase, path);
   }
 
   function pathHasClass(e: Event, cls: string): boolean {

@@ -44,34 +44,32 @@ func TestSessionCookieAndOriginChecks(t *testing.T) {
 	sameReq := httptest.NewRequest(http.MethodGet, "https://desktop.example.com/ws", nil)
 	sameReq.Host = "desktop.example.com"
 	sameReq.Header.Set("Origin", "https://desktop.example.com")
-	if !checkOrigin(sameReq) {
+	if !checkOriginFor(sameReq, nil) {
 		t.Fatal("expected same-origin WS request to be allowed")
 	}
 
 	evilReq := httptest.NewRequest(http.MethodGet, "https://desktop.example.com/ws", nil)
 	evilReq.Host = "desktop.example.com"
 	evilReq.Header.Set("Origin", "https://evil.example.com")
-	if checkOrigin(evilReq) {
+	if checkOriginFor(evilReq, nil) {
 		t.Fatal("expected cross-origin WS request to be rejected")
+	}
+	if !checkOriginFor(evilReq, []string{"https://evil.example.com"}) {
+		t.Fatal("expected explicitly allowlisted Origin to be allowed")
 	}
 
 	// Loopback dev (Vite :5173 -> Go :6080) allowed
 	devReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:6080/ws", nil)
 	devReq.Host = "127.0.0.1:6080"
 	devReq.Header.Set("Origin", "http://localhost:5173")
-	if !checkOrigin(devReq) {
+	if !checkOriginFor(devReq, nil) {
 		t.Fatal("expected loopback dev Origin to be allowed")
 	}
 }
 
 func TestWebSocketSubprotocolSessionRestore(t *testing.T) {
-	origHub := hub
-	hub = newHub()
-	defer func() { hub = origHub }()
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", handleWS)
-	srv := httptest.NewServer(mux)
+	app := newBridgeApp(BridgeConfig{DisplayNum: 10})
+	srv := httptest.NewServer(app.Handler())
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
@@ -107,44 +105,22 @@ func TestWebSocketSubprotocolSessionRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second WS dial failed: %v", err)
 	}
+	defer ws2.Close()
 
 	_ = ws2.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, msg1, err := ws2.ReadMessage()
 	if err != nil || len(msg1) == 0 || msg1[0] != MsgRestore {
-		_ = ws2.Close()
 		t.Fatalf("expected MsgRestore on reconnect, got err=%v msg=%v", err, msg1)
 	}
 	_, msg2, err := ws2.ReadMessage()
 	if err != nil || len(msg2) == 0 || msg2[0] != MsgRestoreDone {
-		_ = ws2.Close()
 		t.Fatalf("expected MsgRestoreDone on reconnect, got err=%v msg=%v", err, msg2)
-	}
-	_ = ws2.Close()
-	// Wait for handleWS goroutine to finish unregisterBrowser before defer restores global hub
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		hub.mu.Lock()
-		n := len(hub.browserConns)
-		hub.mu.Unlock()
-		if n == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
 func TestSessionRestoreCheckpointAndWAL(t *testing.T) {
-	origHub := hub
-	hub = newHub()
-	defer func() { hub = origHub }()
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", handleWS)
-	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
-		ensureSessionCookie(w, r)
-		w.WriteHeader(http.StatusOK)
-	})
-	srv := httptest.NewServer(mux)
+	app := newBridgeApp(BridgeConfig{DisplayNum: 10})
+	srv := httptest.NewServer(app.Handler())
 	defer srv.Close()
 
 	// 1. Obtain persistent HttpOnly session cookie
@@ -181,7 +157,7 @@ func TestSessionRestoreCheckpointAndWAL(t *testing.T) {
 	// 3. Connect simulated X11 client via net.Pipe
 	x11ServerSide, x11AppSide := net.Pipe()
 	defer x11AppSide.Close()
-	go handleX11Connection(x11ServerSide)
+	go app.handleX11Connection(x11ServerSide)
 
 	readFrame := func(ws *websocket.Conn) []byte {
 		t.Helper()
@@ -318,9 +294,8 @@ func TestFileTransferAPIAndSecurity(t *testing.T) {
 		t.Fatalf("symlink failed: %v", err)
 	}
 
-	mux := http.NewServeMux()
-	registerFileRoutes(mux, filesRoot)
-	srv := httptest.NewServer(mux)
+	app := newBridgeApp(BridgeConfig{FilesRoot: filesRoot})
+	srv := httptest.NewServer(app.Handler())
 	defer srv.Close()
 
 	// 1. Upload file via multipart POST
@@ -407,24 +382,33 @@ func TestFileTransferAPIAndSecurity(t *testing.T) {
 	}
 }
 
-func TestX11SwapDetector(t *testing.T) {
-	var d x11SwapDetector
+func TestX11SwapDetectionInStreamProcessor(t *testing.T) {
+	proc := newX11StreamProcessor(1)
+	feedSwap := func(chunk []byte) bool {
+		saw := false
+		proc.feed(chunk, false, func(_ []byte, isSwap bool) {
+			if isSwap {
+				saw = true
+			}
+		})
+		return saw
+	}
 	// 12-byte little-endian X11 setup request (0 auth)
 	setup := []byte{0x6c, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-	if d.feed(setup) {
+	if feedSwap(setup) {
 		t.Fatal("handshake must not trigger swap")
 	}
 	// Non-GLX request containing bytes 143, 11 inside payload (must NOT false-positive)
 	fakePayloadReq := []byte{72, 2, 3, 0, 143, 11, 3, 0, 0, 0, 0, 0}
-	if d.feed(fakePayloadReq) {
+	if feedSwap(fakePayloadReq) {
 		t.Fatal("payload bytes matching 143,11 inside PutImage must not trigger swap")
 	}
 	// Real GLX SwapBuffers (major=143, minor=11, length=3 words = 12 bytes), split across 2 reads
 	swapReq := []byte{143, 11, 3, 0, 1, 0, 0, 0, 2, 0, 0, 0}
-	if d.feed(swapReq[:2]) {
+	if feedSwap(swapReq[:2]) {
 		t.Fatal("partial header must not trigger swap yet")
 	}
-	if !d.feed(swapReq[2:]) {
+	if !feedSwap(swapReq[2:]) {
 		t.Fatal("complete GLX SwapBuffers must trigger swap")
 	}
 }
@@ -461,13 +445,8 @@ func TestWebSocketZstdCompression(t *testing.T) {
 	}
 
 	// 3. End-to-end /ws?compress=zstd bidirectional frame delivery
-	origHub := hub
-	hub = newHub()
-	defer func() { hub = origHub }()
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", handleWS)
-	srv := httptest.NewServer(mux)
+	app := newBridgeApp(BridgeConfig{DisplayNum: 10})
+	srv := httptest.NewServer(app.Handler())
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?compress=zstd"
@@ -483,7 +462,7 @@ func TestWebSocketZstdCompression(t *testing.T) {
 	x11ServerSide, x11AppSide := net.Pipe()
 	defer x11ServerSide.Close()
 	defer x11AppSide.Close()
-	cid := hub.registerX11Client(x11ServerSide)
+	cid := app.hub.registerX11Client(x11ServerSide)
 
 	// Read MsgConnect (small -> uncompressed)
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -497,7 +476,7 @@ func TestWebSocketZstdCompression(t *testing.T) {
 	pkt[0] = MsgData
 	binary.BigEndian.PutUint32(pkt[1:5], cid)
 	copy(pkt[5:], bytes.Repeat([]byte("ABCD1234"), 256))
-	hub.recordAndBroadcast(cid, pkt, false)
+	app.hub.recordAndBroadcast(cid, pkt, false)
 
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, f1, err := ws.ReadMessage()
@@ -559,21 +538,11 @@ func buildTestIPPReq(op uint16, reqID uint32, attrs map[string]string, jobID int
 }
 
 func TestVirtualIPPPrinterAndPrintAPI(t *testing.T) {
-	origHub := hub
-	hub = newHub()
-	printerStore.clear()
-	defer func() {
-		hub = origHub
-		printerStore.clear()
-	}()
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", handleWS)
-	registerPrintRoutes(mux)
-	webSrv := httptest.NewServer(mux)
+	app := newBridgeApp(BridgeConfig{DisplayNum: 10})
+	webSrv := httptest.NewServer(app.Handler())
 	defer webSrv.Close()
 
-	ippSrv := httptest.NewServer(http.HandlerFunc(handleIPP))
+	ippSrv := httptest.NewServer(app.ippHandler())
 	defer ippSrv.Close()
 
 	// 1. PPD endpoint

@@ -6,6 +6,7 @@ const { decompress: zstdDecompress } = createRequire(path.resolve(process.cwd(),
 import {
   OPCODES,
   EVENTS,
+  EVENT_MASKS,
   OpcodeCategory,
   getOpcodeCategory,
   buildConnectionSetupReply,
@@ -38,6 +39,29 @@ import { createDefaultOpcodeRegistry, defaultTypedHandlers, parseX11FontSpec } f
 import { decodeX11Frame, decodeX11Request, decodeBridgeFrame, BRIDGE_MSG } from '../client/src/x11/requests.ts';
 const handleRender = createDefaultOpcodeRegistry().get(OPCODES.Render)!;
 import { TITLEBAR_HEIGHT } from '../client/src/x11/constants.ts';
+import { resolveApiUrl, formatBytes, parseBoolAttr, isImageIcon } from '../client/src/lib/ui.ts';
+import { parentDirectory, sharedFileDownloadUrl, listSharedFiles, deleteSharedFile } from '../client/src/lib/files-api.ts';
+import {
+  getTopLevelWindow,
+  getDrawableOffset,
+  getWindowRootOrigin,
+  findWindowAtRoot,
+  getOccludingSiblings,
+  needsDrawableClip,
+  type IGeometryStore,
+} from '../client/src/x11/geometry.ts';
+import { X11ClipboardManager, type IClipboardHost } from '../client/src/x11/clipboard.ts';
+import { bytesToBase64, base64ToBytes, exportSnapshotBytes, importSnapshotBytes, type ISnapshotHost } from '../client/src/x11/snapshot.ts';
+import { X11InputDispatcher, type IInputHost } from '../client/src/x11/input-dispatch.ts';
+import {
+  HostSessionStore,
+  SESSION_STORAGE_PREFIX,
+  normalizeWsSessionUrl,
+  isValidHexSessionId,
+  listStoredHostSessions,
+  clearStoredHostSession,
+  type StorageLike,
+} from '../client/src/x11/session-store.ts';
 
 console.log('--- Running Protocol & Engine Unit Tests ---');
 
@@ -2508,6 +2532,338 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
   assert.strictEqual(modalWin.transientFor, undefined, 'DeleteProperty(WM_TRANSIENT_FOR) must clear transientFor');
 
   console.log('✔ WM_TRANSIENT_FOR tracking, MapWindow clamping & transient close refocus verified');
+}
+
+// Shared UI Helpers (client/src/lib/ui.ts)
+{
+  assert.strictEqual(resolveApiUrl('', '/api/session'), '/api/session');
+  assert.strictEqual(resolveApiUrl('/x11///', '/api/session'), '/x11/api/session');
+  assert.strictEqual(formatBytes(512), '512 B');
+  assert.strictEqual(formatBytes(2048), '2.0 KB');
+  assert.strictEqual(formatBytes(1024 * 1024 * 3), '3.0 MB');
+  assert.strictEqual(parseBoolAttr(undefined, true), true);
+  assert.strictEqual(parseBoolAttr(undefined, false), false);
+  assert.strictEqual(parseBoolAttr('false', true), false);
+  assert.strictEqual(parseBoolAttr('0', true), false);
+  assert.strictEqual(parseBoolAttr('', false), true);
+  assert.strictEqual(parseBoolAttr('true', false), true);
+  assert.strictEqual(parseBoolAttr('bogus', false), false);
+  assert.strictEqual(isImageIcon('/icon.svg'), true);
+  assert.strictEqual(isImageIcon('data:image/png;base64,AA=='), true);
+  assert.strictEqual(isImageIcon('📟'), false);
+  assert.strictEqual(parentDirectory('a/b/c'), 'a/b');
+  assert.strictEqual(parentDirectory('only'), '');
+  assert.strictEqual(sharedFileDownloadUrl('/x11/', 'sub/a b.txt'), '/x11/api/files/download?path=sub%2Fa%20b.txt');
+  console.log('✔ Shared UI & files-api helpers verified');
+}
+
+// Geometry & Hit-Testing (client/src/x11/geometry.ts)
+{
+  const makeWin = (overrides: Record<string, any>): any => ({
+    id: 1,
+    clientId: 1,
+    parentId: 0,
+    children: [],
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 100,
+    depth: 24,
+    borderWidth: 0,
+    windowClass: 1,
+    mapped: true,
+    eventMask: 0,
+    allEventMasks: 0,
+    clientEventMasks: new Map(),
+    properties: new Map(),
+    title: '',
+    canvas: null,
+    ctx: null,
+    isTopLevel: false,
+    zIndex: 1,
+    ...overrides,
+  });
+
+  const root = makeWin({ id: 1, width: 1920, height: 1080, children: [10, 20] });
+  const topA = makeWin({ id: 10, parentId: 1, x: 50, y: 60, width: 300, height: 200, isTopLevel: true, zIndex: 5, children: [11, 12] });
+  const childBack = makeWin({ id: 11, parentId: 10, x: 10, y: 20, width: 80, height: 40 });
+  const childFront = makeWin({ id: 12, parentId: 10, x: 30, y: 25, width: 80, height: 40 });
+  const popup = makeWin({ id: 20, parentId: 1, x: 70, y: 70, width: 50, height: 50, isTopLevel: true, overrideRedirect: true, zIndex: 1 });
+
+  const store: IGeometryStore = {
+    rootWindowId: 1,
+    windows: new Map([[1, root], [10, topA], [11, childBack], [12, childFront], [20, popup]]),
+    pixmaps: new Map(),
+  };
+
+  assert.strictEqual(getTopLevelWindow(store, childBack).id, 10);
+  assert.deepStrictEqual(getDrawableOffset(store, 11), { x: 10, y: 20 });
+  assert.deepStrictEqual(getWindowRootOrigin(store, childBack), { x: 60, y: 80 });
+  // Override-redirect popup beats higher-zIndex normal top-level
+  assert.strictEqual(findWindowAtRoot(store, 85, 85).id, 20);
+  // Outside popup, hits front-most sibling child (12) inside topA (10)
+  assert.strictEqual(findWindowAtRoot(store, 130, 95).id, 12);
+  // Occluding sibling detection: childFront (12) occludes childBack (11), not vice versa
+  const occ = getOccludingSiblings(store, childBack);
+  assert.strictEqual(occ?.length, 1);
+  assert.deepStrictEqual(occ![0], { x: 30, y: 25, w: 80, h: 40 });
+  assert.strictEqual(getOccludingSiblings(store, childFront), null);
+  assert.strictEqual(needsDrawableClip(store, 11, undefined, 0, 0, 10, 10), true);
+  console.log('✔ Geometry, hit-testing & sibling occlusion (geometry.ts) verified');
+}
+
+// Clipboard & INCR Manager (client/src/x11/clipboard.ts)
+{
+  const atoms = new AtomTable();
+  const incrAtom = atoms.intern('INCR', false);
+  const utf8Atom = atoms.intern('UTF8_STRING', false);
+  const propAtom = atoms.intern('X_SEL', false);
+  const targetsAtom = atoms.intern('TARGETS', false);
+  const pngAtom = atoms.intern('image/png', false);
+
+  const sent: Array<{ cid: number; data: Uint8Array }> = [];
+  const clipWin: any = { id: 0x00fffffe, properties: new Map() };
+  const reqWin: any = { id: 0x200, properties: new Map() };
+  const client: any = { id: 7, sequenceNumber: 42, byteOrder: 'little', isLE: true };
+
+  const host: IClipboardHost = {
+    clipboardWindowId: 0x00fffffe,
+    atoms,
+    windows: new Map([[clipWin.id, clipWin], [reqWin.id, reqWin]]),
+    clients: new Map([[7, client]]),
+    selections: new Map(),
+    clipboardText: '',
+    hostClipboardText: '',
+    clipboardImageBytes: null,
+    clipboardImageUrl: null,
+    sendToClient: (cid, data) => sent.push({ cid, data }),
+    addLog: () => {},
+  };
+
+  const cm = new X11ClipboardManager();
+  // INCR start -> chunk 1 -> chunk 2 -> 0-length terminator
+  cm.handlePropertyChange(host, 7, propAtom, incrAtom, new Uint8Array(4));
+  cm.handlePropertyChange(host, 7, propAtom, utf8Atom, new TextEncoder().encode('Hello '));
+  cm.handlePropertyChange(host, 7, propAtom, utf8Atom, new TextEncoder().encode('INCR!'));
+  assert.strictEqual(sent.length, 3, 'Each INCR step must emit PropertyNotify(Delete)');
+  cm.handlePropertyChange(host, 7, propAtom, utf8Atom, new Uint8Array(0));
+  assert.strictEqual(host.clipboardText, 'Hello INCR!');
+
+  // Host PNG + TARGETS conversion
+  const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  cm.setHostClipboardImage(host, fakePng);
+  sent.length = 0;
+  cm.handleHostConversion(host, client, true, 99, 1000, reqWin.id, atoms.intern('CLIPBOARD', false), targetsAtom, propAtom);
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(sent[0].data[0], 31, 'Must emit SelectionNotify (31)');
+  const targetsProp = reqWin.properties.get(propAtom);
+  assert.ok(targetsProp && targetsProp.data.length === 20, 'TARGETS must advertise 5 atoms including image/png');
+  cm.handleHostConversion(host, client, true, 100, 1001, reqWin.id, atoms.intern('CLIPBOARD', false), pngAtom, propAtom);
+  assert.deepStrictEqual(Array.from(reqWin.properties.get(propAtom).data), [0x89, 0x50, 0x4e, 0x47]);
+  console.log('✔ X11ClipboardManager INCR & TARGETS/PNG conversion (clipboard.ts) verified');
+}
+
+// Snapshot Round-Trip (client/src/x11/snapshot.ts)
+{
+  const raw = new Uint8Array([0, 1, 2, 253, 254, 255]);
+  assert.deepStrictEqual(Array.from(base64ToBytes(bytesToBase64(raw))), Array.from(raw));
+
+  const atoms = new AtomTable();
+  const customAtom = atoms.intern('CUSTOM_PROP', false);
+  let rootInits = 0;
+  const makeHost = (): ISnapshotHost => {
+    const h: any = {
+      rootWindowId: 1,
+      defaultColormapId: 2,
+      rootVisualId: 0x20,
+      atoms: new AtomTable(),
+      windows: new Map(),
+      pixmaps: new Map(),
+      graphicsContexts: new Map(),
+      colormaps: new Map([[2, { id: 2, entries: new Map() }]]),
+      fonts: new Map(),
+      clients: new Map(),
+      selections: new Map(),
+      randrEventMasks: new Map(),
+      xiRawMotionClients: new Set(),
+      pointerGrab: null,
+      keyboardGrab: null,
+      activeWindowId: null,
+      inputFocusWindowId: null,
+      lastHoverWindowId: null,
+      nextZIndex: 10,
+      clipboardText: '',
+      hostClipboardText: '',
+      initRootWindow: () => {
+        rootInits++;
+        h.windows.set(1, {
+          id: 1, clientId: 0, parentId: 0, children: [], x: 0, y: 0, width: 800, height: 600,
+          depth: 24, borderWidth: 0, windowClass: 1, mapped: true, eventMask: 0, allEventMasks: 0,
+          clientEventMasks: new Map(), properties: new Map(), title: 'Root', canvas: null, ctx: null, isTopLevel: false,
+        });
+      },
+      initDefaultColormap: () => { h.colormaps.set(2, { id: 2, entries: new Map() }); },
+    };
+    return h;
+  };
+
+  const src = makeHost();
+  src.atoms = atoms;
+  src.initRootWindow();
+  src.clients.set(1, {
+    id: 1, resourceIdBase: 0x200000, resourceIdMask: 0x1fffff, sequenceNumber: 12,
+    lastSeq: 12, handshakeDone: true, byteOrder: 'little', isLE: true, buffer: new Uint8Array([9, 8]),
+  });
+  src.windows.set(0x200001, {
+    id: 0x200001, clientId: 1, parentId: 1, children: [], x: 10, y: 40, width: 200, height: 150,
+    depth: 24, borderWidth: 0, windowClass: 1, mapped: true, eventMask: 1, allEventMasks: 1,
+    clientEventMasks: new Map([[1, 1]]), properties: new Map([[customAtom, { type: 31, format: 8, data: new Uint8Array([65, 66]) }]]),
+    title: 'SavedApp', canvas: null as any, ctx: null as any, isTopLevel: true, zIndex: 15,
+  });
+  src.activeWindowId = 0x200001;
+  src.clipboardText = 'snap-clip';
+
+  const bytes = exportSnapshotBytes(src);
+  const dst = makeHost();
+  await importSnapshotBytes(dst, bytes);
+  assert.strictEqual(dst.atoms.getId('CUSTOM_PROP'), customAtom);
+  assert.strictEqual(dst.windows.get(0x200001)?.title, 'SavedApp');
+  assert.deepStrictEqual(Array.from(dst.windows.get(0x200001)!.properties.get(customAtom)!.data), [65, 66]);
+  assert.deepStrictEqual(Array.from(dst.clients.get(1)!.buffer), [9, 8]);
+  assert.strictEqual(dst.activeWindowId, 0x200001);
+  assert.strictEqual(dst.clipboardText, 'snap-clip');
+
+  // Empty bytes cleanly resets state
+  rootInits = 0;
+  await importSnapshotBytes(dst, new Uint8Array(0));
+  assert.strictEqual(dst.windows.size, 1);
+  assert.strictEqual(rootInits, 1);
+  console.log('✔ Snapshot export/import round-trip (snapshot.ts) verified');
+}
+
+// Input Dispatcher (client/src/x11/input-dispatch.ts)
+{
+  const sent: Array<{ cid: number; data: Uint8Array }> = [];
+  const w1: any = {
+    id: 10, clientId: 1, parentId: 1, children: [], x: 0, y: 0, width: 200, height: 200,
+    mapped: true, isTopLevel: true, eventMask: EVENT_MASKS.EnterWindow | EVENT_MASKS.LeaveWindow | EVENT_MASKS.ButtonPress | EVENT_MASKS.ButtonRelease,
+    allEventMasks: EVENT_MASKS.EnterWindow | EVENT_MASKS.LeaveWindow | EVENT_MASKS.ButtonPress | EVENT_MASKS.ButtonRelease,
+    clientEventMasks: new Map([[1, EVENT_MASKS.EnterWindow | EVENT_MASKS.LeaveWindow | EVENT_MASKS.ButtonPress | EVENT_MASKS.ButtonRelease]]),
+    zIndex: 2,
+  };
+  const root: any = { id: 1, clientId: 0, parentId: 0, children: [10], x: 0, y: 0, width: 800, height: 600, mapped: true, eventMask: 0, allEventMasks: 0, clientEventMasks: new Map() };
+  const client: any = { id: 1, sequenceNumber: 5, byteOrder: 'little', isLE: true };
+
+  const host: IInputHost = {
+    rootWindowId: 1,
+    windows: new Map([[1, root], [10, w1]]),
+    clients: new Map([[1, client]]),
+    xkbEventClients: new Set(),
+    pointerGrab: null,
+    keyboardGrab: null,
+    activeWindowId: 10,
+    inputFocusWindowId: 10,
+    lastHoverWindowId: null,
+    rootPointerX: 0,
+    rootPointerY: 0,
+    pointerButtons: 0,
+    pressedKeycodes: new Set(),
+    lockedModifiers: 0,
+    activeDomCodeToKeycode: new Map(),
+    updateRootPointer: (x, y) => { host.rootPointerX = x; host.rootPointerY = y; },
+    getWindowRootOrigin: (w) => ({ x: w.x, y: w.y }),
+    getTopLevelWindow: (w) => w,
+    findWindowAtRoot: (x, y) => (x < 200 && y < 200 ? w1 : root),
+    findDeepestChildAt: (w) => w,
+    focusWindow: () => {},
+    sendToClient: (cid, data) => sent.push({ cid, data }),
+    sendEventToMask: (win, mask, build) => {
+      if ((win.eventMask & mask) !== 0) sent.push({ cid: win.clientId, data: build(client.sequenceNumber) });
+    },
+    addLog: () => {},
+  };
+
+  const dispatcher = new X11InputDispatcher();
+  // Enter w1 -> emits EnterNotify (7), then leave to root -> emits LeaveNotify (8)
+  dispatcher.handlePointerMotion(host, 10, { clientX: 50, clientY: 50, buttons: 0 } as MouseEvent);
+  assert.strictEqual(sent[0]?.data[0], EVENTS.EnterNotify);
+  sent.length = 0;
+  dispatcher.handlePointerMotion(host, 1, { clientX: 500, clientY: 500, buttons: 0 } as MouseEvent);
+  assert.strictEqual(sent[0]?.data[0], EVENTS.LeaveNotify);
+
+  // Wheel down (deltaY = 120) -> emits ButtonPress(5) + ButtonRelease(5)
+  sent.length = 0;
+  dispatcher.handleWheelEvent(host, 10, { clientX: 50, clientY: 50, buttons: 0, deltaX: 0, deltaY: 120, deltaMode: 0, preventDefault() {} } as unknown as WheelEvent);
+  assert.strictEqual(sent.length, 2);
+  assert.strictEqual(sent[0].data[0], EVENTS.ButtonPress);
+  assert.strictEqual(sent[0].data[1], 5);
+  assert.strictEqual(sent[1].data[0], EVENTS.ButtonRelease);
+  assert.strictEqual(sent[1].data[1], 5);
+  console.log('✔ X11InputDispatcher crossing & wheel dispatch (input-dispatch.ts) verified');
+}
+
+// Files API helper with injectable fetchFn (client/src/lib/files-api.ts)
+{
+  const urls: string[] = [];
+  const fakeFetch = (async (input: any, init?: any) => {
+    urls.push(`${init?.method || 'GET'} ${String(input)}`);
+    return { ok: true, json: async () => ({ path: 'docs', entries: [{ name: 'a.txt', path: 'docs/a.txt', size: 12, is_dir: false, mod_time: 1 }] }), text: async () => '' };
+  }) as unknown as typeof fetch;
+
+  const listed = await listSharedFiles('/x11', 'docs', fakeFetch);
+  assert.strictEqual(listed.path, 'docs');
+  assert.strictEqual(listed.entries.length, 1);
+  await deleteSharedFile('/x11', 'docs/a.txt', fakeFetch);
+  assert.deepStrictEqual(urls, ['GET /x11/api/files?path=docs', 'DELETE /x11/api/files?path=docs%2Fa.txt']);
+  console.log('✔ files-api injectable fetch helpers verified');
+}
+
+// Injectable HostSessionStore (client/src/x11/session-store.ts)
+{
+  const backing = new Map<string, string>();
+  const fakeStorage: StorageLike = {
+    get length() { return backing.size; },
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => { backing.set(k, v); },
+    removeItem: (k) => { backing.delete(k); },
+    key: (i) => Array.from(backing.keys())[i] ?? null,
+  };
+
+  assert.strictEqual(
+    normalizeWsSessionUrl('wss://host.example:8443/x11/ws?compress=zstd&foo=1'),
+    'wss://host.example:8443/x11/ws?foo=1'
+  );
+  assert.strictEqual(isValidHexSessionId('a1'.repeat(16)), true);
+  assert.strictEqual(isValidHexSessionId('not-hex!'), false);
+
+  const store = new HostSessionStore(fakeStorage);
+  const s1 = store.loadOrCreate('ws://host-a:6080/ws', '/a');
+  assert.strictEqual(isValidHexSessionId(s1.sessionId), true);
+  s1.launchedApps = ['xterm'];
+  s1.updatedAt = 100;
+  store.save(s1);
+
+  // Re-loading same host returns same sessionId and launchedApps
+  const s1Again = store.loadOrCreate('ws://host-a:6080/ws', '/a');
+  assert.strictEqual(s1Again.sessionId, s1.sessionId);
+  assert.deepStrictEqual(s1Again.launchedApps, ['xterm']);
+
+  const s2 = store.loadOrCreate('ws://host-b:6080/ws', '/b');
+  s2.updatedAt = 200;
+  store.save(s2);
+
+  // Corrupt entry must be skipped without breaking list()
+  fakeStorage.setItem(SESSION_STORAGE_PREFIX + 'ws://broken/ws', '{not-json');
+  const listed = listStoredHostSessions(fakeStorage);
+  assert.strictEqual(listed.length, 2);
+  assert.strictEqual(listed[0].wsUrl, 'ws://host-b:6080/ws', 'Sessions must sort newest-first');
+
+  clearStoredHostSession('ws://host-a:6080/ws?compress=zstd', fakeStorage);
+  assert.strictEqual(listStoredHostSessions(fakeStorage).length, 1);
+
+  clearStoredHostSession(undefined, fakeStorage);
+  assert.strictEqual(listStoredHostSessions(fakeStorage).length, 0);
+  console.log('✔ HostSessionStore & session-store helpers verified');
 }
 
 console.log('ALL UNIT TESTS PASSED! 🚀');

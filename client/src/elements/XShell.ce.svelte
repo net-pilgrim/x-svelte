@@ -24,6 +24,7 @@
   import Desktop from '../components/Desktop.svelte';
   import type { PrintJobSummary, X11WindowSummary } from '../components/Display.svelte';
   import type { WMConfig } from '../config/wm-config';
+  import { parseBoolAttr } from '../lib/ui';
   import { X11Server, type StoredHostSession } from '../x11/server.svelte';
 
   interface Props {
@@ -62,15 +63,6 @@
   onDestroy(() => {
     server.destroy();
   });
-
-  function toBool(value: boolean | string | undefined, fallback: boolean): boolean {
-    if (value === undefined || value === null) return fallback;
-    if (typeof value === 'boolean') return value;
-    const normalized = value.trim().toLowerCase();
-    if (normalized === '' || normalized === 'true' || normalized === '1') return true;
-    if (normalized === 'false' || normalized === '0') return false;
-    return fallback;
-  }
 
   let parsedConfig = $derived.by<WMConfig | null>(() => {
     if (!config) return null;
@@ -154,12 +146,12 @@
   config={parsedConfig}
   {brandTitle}
   {brandIcon}
-  showDock={toBool(showDock, true)}
-  showTaskbar={toBool(showTaskbar, true)}
-  autoConnect={toBool(autoConnect, true)}
-  captureGlobalKeys={toBool(captureGlobalKeys, false)}
-  autoPrint={toBool(autoPrint, true)}
-  audio={toBool(audio, true)}
+  showDock={parseBoolAttr(showDock, true)}
+  showTaskbar={parseBoolAttr(showTaskbar, true)}
+  autoConnect={parseBoolAttr(autoConnect, true)}
+  captureGlobalKeys={parseBoolAttr(captureGlobalKeys, false)}
+  autoPrint={parseBoolAttr(autoPrint, true)}
+  audio={parseBoolAttr(audio, true)}
   customElementSlots={true}
   onconnect={() => emit('x11-connect')}
   ondisconnect={() => emit('x11-disconnect')}
