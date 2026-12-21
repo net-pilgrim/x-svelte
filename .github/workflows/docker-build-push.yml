@@ -51,7 +51,7 @@ jobs:
       - name: Build Go Server Bridge
         run: |
           cd server/go
-          go build -o x11-bridge main.go
+          go build -o x11-bridge .
 
       - name: Run Protocol & Unit Tests
         run: |
