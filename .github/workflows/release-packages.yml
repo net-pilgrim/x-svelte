@@ -1,0 +1,140 @@
+name: Build and Release Linux Packages
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version without leading v (e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build .deb, .rpm, and .apk Packages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine package version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+            PKG_VERSION="${RAW_TAG#v}"
+          else
+            PKG_VERSION="${INPUT_VERSION#v}"
+            RAW_TAG="v${PKG_VERSION}"
+          fi
+          if [[ ! "${PKG_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver package version: ${PKG_VERSION}" >&2
+            exit 1
+          fi
+          echo "version=${PKG_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${RAW_TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: client/package-lock.json
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache-dependency-path: server/go/go.sum
+
+      - name: Build frontend static assets
+        run: |
+          cd client
+          npm ci
+          npm run check
+          npm run build
+
+      - name: Test and build static Linux binaries
+        run: |
+          mkdir -p dist/packages
+          cd server/go
+          go test -race ./...
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
+              go build -trimpath -ldflags="-s -w" -o "../../dist/x11-bridge-${arch}" .
+            file_info="$(file "../../dist/x11-bridge-${arch}")"
+            grep -q "statically linked" <<< "${file_info}"
+          done
+
+      - name: Install nFPM
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.2
+          echo "$(go env GOPATH)/bin" >> "${GITHUB_PATH}"
+
+      - name: Package deb, rpm, and apk
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          for arch in amd64 arm64; do
+            export ARCH="${arch}"
+            for fmt in deb rpm apk; do
+              nfpm package --config packaging/nfpm.yaml --packager "${fmt}" --target dist/packages/
+            done
+          done
+          (cd dist/packages && sha256sum *.deb *.rpm *.apk > SHA256SUMS.txt)
+          ls -lh dist/packages
+
+      - name: Verify generated packages
+        run: |
+          for f in dist/packages/*.deb; do
+            info="$(dpkg-deb -I "${f}")"
+            files="$(dpkg-deb -c "${f}")"
+            grep -q "Package: x-svelte" <<< "${info}"
+            grep -q "/usr/bin/x11-bridge" <<< "${files}"
+            grep -q "/usr/share/x-svelte/dist/index.html" <<< "${files}"
+            grep -q "/usr/share/x-svelte/dist/assets/" <<< "${files}"
+            grep -q "/usr/lib/systemd/user/x-svelte.service" <<< "${files}"
+          done
+          for f in dist/packages/*.rpm; do
+            info="$(rpm -qp --nosignature -i "${f}")"
+            files="$(rpm -qp --nosignature -l "${f}")"
+            grep -q "Name.*: x-svelte" <<< "${info}"
+            grep -q "^/usr/bin/x11-bridge$" <<< "${files}"
+            grep -q "^/usr/share/x-svelte/dist/index.html$" <<< "${files}"
+            grep -q "/usr/share/x-svelte/dist/assets/" <<< "${files}"
+            grep -q "^/usr/lib/systemd/user/x-svelte.service$" <<< "${files}"
+          done
+          for f in dist/packages/*.apk; do
+            files="$(gunzip -c "${f}" | tar -itf -)"
+            grep -q "^\.PKGINFO$" <<< "${files}"
+            grep -q "usr/bin/x11-bridge$" <<< "${files}"
+            grep -q "usr/share/x-svelte/dist/index.html$" <<< "${files}"
+            grep -q "usr/share/x-svelte/dist/assets/" <<< "${files}"
+          done
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages-${{ steps.ver.outputs.version }}
+          path: dist/packages/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/packages/* --clobber
+          else
+            gh release create "${TAG}" dist/packages/* \
+              --title "${TAG}" \
+              --generate-notes
+          fi

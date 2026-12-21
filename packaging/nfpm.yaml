@@ -1,0 +1,47 @@
+name: x-svelte
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: x11
+priority: optional
+maintainer: X-Svelte Maintainers <https://github.com/net-pilgrim/x-svelte>
+description: |
+  In-browser X11 display server via WebSocket.
+  Ships the static x11-bridge Go daemon and built Svelte 5 web frontend.
+vendor: X-Svelte
+homepage: https://github.com/net-pilgrim/x-svelte
+license: AGPL-3.0-only
+
+contents:
+  - src: dist/x11-bridge-${ARCH}
+    dst: /usr/bin/x11-bridge
+    file_info:
+      mode: 0755
+
+  - src: client/dist/
+    dst: /usr/share/x-svelte/dist
+    type: tree
+
+  - src: packaging/x-svelte.service
+    dst: /usr/lib/systemd/user/x-svelte.service
+    packager: deb
+    file_info:
+      mode: 0644
+
+  - src: packaging/x-svelte.service
+    dst: /usr/lib/systemd/user/x-svelte.service
+    packager: rpm
+    file_info:
+      mode: 0644
+
+  - src: LICENSE
+    dst: /usr/share/licenses/x-svelte/LICENSE
+    file_info:
+      mode: 0644
+
+rpm:
+  group: User Interface/X
+  compression: gzip
+
+deb:
+  compression: gzip

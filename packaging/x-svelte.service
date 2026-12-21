@@ -1,0 +1,12 @@
+[Unit]
+Description=X-Svelte In-Browser X11 Display Server Bridge
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/x11-bridge -bind 127.0.0.1 -ws-port 6080 -display 10 -ipp-port 6631 -static /usr/share/x-svelte/dist
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
