@@ -15,6 +15,7 @@ license: AGPL-3.0-only
 contents:
   - src: dist/x11-bridge-${ARCH}
     dst: /usr/bin/x11-bridge
+    expand: true
     file_info:
       mode: 0755
 
