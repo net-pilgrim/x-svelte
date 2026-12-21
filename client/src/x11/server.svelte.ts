@@ -302,6 +302,7 @@ export class X11Server implements IX11ServerContext {
   public apiBase = '';
   public wsUrl = '';
   public autoPrint = true;
+  public onBell?: (percent?: number) => void;
   private _activeWsUrl = '';
   private _sessionKeyUrl = '';
   private _sessionId = '';
@@ -726,6 +727,14 @@ export class X11Server implements IX11ServerContext {
     try {
       sessionStorage.setItem(SESSION_STORAGE_PREFIX + entry.wsUrl, JSON.stringify(entry));
     } catch {}
+  }
+
+  public getSessionId(): string {
+    return this._sessionId;
+  }
+
+  public getResolvedWsUrl(): string {
+    return this.resolveWsUrl();
   }
 
   public getSessionInfo(): StoredHostSession | null {

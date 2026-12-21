@@ -60,6 +60,7 @@ export interface IX11ServerContext {
   setHostClipboardImage?(pngBytes: Uint8Array): void;
   onAppCopiedText(text: string): void;
   onAppCopiedImage?(pngBytes: Uint8Array): void;
+  onBell?(percent?: number): void;
   handleClipboardPropertyChange?(clientId: number, propertyAtom: number, typeAtom: number, data: Uint8Array): void;
   handleHostClipboardConversion(
     client: X11ClientConnection,

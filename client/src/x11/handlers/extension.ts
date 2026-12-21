@@ -1111,7 +1111,10 @@ export const extensionHandlerMap: TypedHandlerMap<CoreExtensionRequest> = {
         server.xkbEventClients?.add(client.id);
         return;
       }
-      case XKB_OPCODES.Bell:
+      case XKB_OPCODES.Bell: {
+        server.onBell?.(0);
+        return;
+      }
       case XKB_OPCODES.LatchLockState:
       case XKB_OPCODES.SetControls:
       case XKB_OPCODES.SetDeviceInfo: {

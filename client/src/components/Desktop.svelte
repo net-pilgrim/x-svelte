@@ -20,6 +20,7 @@
     autoConnect?: boolean;
     captureGlobalKeys?: boolean;
     autoPrint?: boolean;
+    audio?: boolean;
     customElementSlots?: boolean;
     dockExtra?: Snippet;
     taskbarExtra?: Snippet;
@@ -44,6 +45,7 @@
     autoConnect = true,
     captureGlobalKeys = true,
     autoPrint = true,
+    audio = true,
     customElementSlots = false,
     dockExtra,
     taskbarExtra,
@@ -66,6 +68,7 @@
   let displayRef = $state<ReturnType<typeof Display> | null>(null);
   let showClipboard = $state(false);
   let clipboardToast = $state<string | null>(null);
+  let audioMuted = $state(false);
 
   interface SharedFileEntry {
     name: string;
@@ -379,6 +382,19 @@
     return server.getSessionInfo();
   }
 
+  export function setAudioMuted(muted: boolean) {
+    audioMuted = muted;
+    displayRef?.setAudioMuted(muted);
+  }
+
+  export function isAudioMuted(): boolean {
+    return audioMuted;
+  }
+
+  function toggleAudioMute() {
+    setAudioMuted(!audioMuted);
+  }
+
   export function toggleAppDrawer(open?: boolean) {
     showHarness = open ?? !showHarness;
   }
@@ -586,6 +602,15 @@
       {:else if customElementSlots}
         <svelte:element this={'slot'} name="taskbar-extra"></svelte:element>
       {/if}
+      {#if audio}
+        <button
+          class="kbd-ime-btn taskbar-audio-btn"
+          class:muted={audioMuted}
+          onclick={toggleAudioMute}
+          title={audioMuted ? 'Unmute remote audio' : 'Mute remote audio'}
+          aria-label={audioMuted ? 'Unmute remote audio' : 'Mute remote audio'}
+        >{audioMuted ? '🔇' : '🔊'}</button>
+      {/if}
       <div class="taskbar-kbd" title="Keyboard Layout & IME Input">
         <button
           class="kbd-ime-btn"
@@ -686,6 +711,7 @@
       {autoConnect}
       {captureGlobalKeys}
       {autoPrint}
+      {audio}
       {onconnect}
       {ondisconnect}
       {onwindowschange}

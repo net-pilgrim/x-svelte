@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"compress/flate"
 	"crypto/rand"
 	"encoding/binary"
@@ -1254,6 +1255,13 @@ func main() {
 	staticDir := flag.String("static", "../../client/dist", "Path to client static files")
 	filesDirFlag := flag.String("files-dir", os.Getenv("X_SVELTE_FILES_DIR"), "Root directory for browser file upload/download (default: ~/files)")
 	allowedOriginsFlag := flag.String("allowed-origins", os.Getenv("X_SVELTE_ALLOWED_ORIGINS"), "Comma-separated extra allowed Origins for WebSocket/API")
+	defaultAudioFIFO := os.Getenv("X_SVELTE_AUDIO_FIFO")
+	if defaultAudioFIFO == "" {
+		defaultAudioFIFO = "/tmp/x-svelte-audio.pcm"
+	}
+	audioFIFOFlag := flag.String("audio-fifo", defaultAudioFIFO, "PulseAudio pipe-sink PCM FIFO path (empty to disable audio forwarding)")
+	audioRateFlag := flag.Int("audio-rate", 48000, "Audio PCM sample rate in Hz")
+	audioChannelsFlag := flag.Int("audio-channels", 2, "Audio PCM channel count (1=mono, 2=stereo)")
 	flag.Parse()
 
 	filesRoot, err := resolveFilesRoot(*filesDirFlag)
@@ -1342,9 +1350,16 @@ func main() {
 		log.Printf("[X11] Note: UNIX socket %s could not be created: %v (TCP only)", unixPath, err)
 	}
 
-	// 3. HTTP and WebSocket routes
+	// 3. Start PulseAudio pipe-sink audio streamer (optional, waits silently if FIFO is absent)
+	audioHub := newAudioHub(*audioRateFlag, *audioChannelsFlag)
+	if *audioFIFOFlag != "" {
+		go audioHub.RunFIFO(context.Background(), *audioFIFOFlag)
+	}
+
+	// 4. HTTP and WebSocket routes
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", handleWS)
+	mux.HandleFunc("/ws/audio", audioHub.HandleWS)
 	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
 		if !checkSameOriginAPI(r) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)

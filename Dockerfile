@@ -111,6 +111,15 @@ RUN apt-get update && \
     rm -f /tmp/onlyoffice-desktopeditors_amd64.deb && \
     rm -rf /var/lib/apt/lists/*
 
+# Install PulseAudio daemon + ALSA-to-Pulse bridge for browser sound forwarding
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pulseaudio \
+        pulseaudio-utils \
+        libasound2-plugins && \
+    printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' > /etc/asound.conf && \
+    rm -rf /var/lib/apt/lists/*
+ENV PULSE_SERVER=unix:/tmp/pulse-native
+
 # Copy helper scripts & entrypoint into base image (stable, rarely change)
 COPY --chown=appuser:appuser scripts/ /app/scripts/
 COPY --chown=appuser:appuser entrypoint.sh /app/entrypoint.sh

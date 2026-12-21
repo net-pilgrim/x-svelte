@@ -298,7 +298,9 @@ export const inputHandlerMap: TypedHandlerMap<InputRequest> = {
   },
 
   ChangeKeyboardControl() {},
-  Bell() {},
+  Bell(server) {
+    server.onBell?.(0);
+  },
   ChangePointerControl() {},
 
   GetKeyboardControl(server, _req, { client, seq, isLE }) {

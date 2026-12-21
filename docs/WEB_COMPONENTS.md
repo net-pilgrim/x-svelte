@@ -54,6 +54,7 @@ npm run build:elements  # builds only dist/x-svelte-elements.js
 | `auto-connect` | `autoConnect` | `"true"` | Automatically fetch `/api/session` and open the WebSocket on mount. Set `"false"` to call `connect()` manually. |
 | `capture-global-keys` | `captureGlobalKeys` | `"false"` | When `"false"`, keyboard and paste events are only captured while `<x-svelte-display>` has focus, leaving host app inputs and shortcuts untouched. Set `"true"` for full-page apps. |
 | `auto-print` | `autoPrint` | `"true"` | Automatically open the browser print dialog when a virtual IPP PDF job arrives. Set `"false"` and listen to `x11-print` to handle printing yourself. |
+| `audio` | `audio` | `"true"` | Connect to the dedicated `/ws/audio` PulseAudio PCM stream (and play X11 Bell via Web Audio). Auto-unlocks on the first user click/keypress; set `"false"` to disable audio. |
 
 ### Methods
 
@@ -65,6 +66,7 @@ npm run build:elements  # builds only dist/x-svelte-elements.js
 - `focusInput(): void` — Focus the hidden IME/keyboard capture input.
 - `getWindows(): X11WindowSummary[]` — Snapshot of current mapped windows (`id`, `title`, `x`, `y`, `width`, `height`, `minimized`, `maximized`, `active`).
 - `getSessionInfo(): StoredHostSession | null` — Lightweight process/session metadata persisted in `sessionStorage` for the current `ws-url` (`sessionId`, `clientIds`, `launchedApps`, `windows` — no rendered pixels).
+- `setAudioMuted(muted: boolean)` / `isAudioMuted(): boolean` — Mute or unmute remote PulseAudio & X11 Bell output.
 - `getServer(): X11Server` — Access the underlying `X11Server` instance.
 
 ### Events

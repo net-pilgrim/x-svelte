@@ -6,6 +6,24 @@ mkdir -p /tmp/.X11-unix 2>/dev/null || true
 chmod 1777 /tmp/.X11-unix 2>/dev/null || true
 rm -f /tmp/.X11-unix/X10 2>/dev/null || true
 
+# Start headless PulseAudio with a pipe-sink FIFO for browser audio forwarding
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-$(id -u)}"
+mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+AUDIO_FIFO="${X_SVELTE_AUDIO_FIFO:-/tmp/x-svelte-audio.pcm}"
+export PULSE_SERVER="${PULSE_SERVER:-unix:/tmp/pulse-native}"
+rm -f /tmp/pulse-native "$AUDIO_FIFO" 2>/dev/null || true
+if command -v pulseaudio >/dev/null 2>&1; then
+  pulseaudio \
+    --daemonize=yes \
+    --disallow-exit \
+    --exit-idle-time=-1 \
+    --disallow-module-loading=no \
+    --load="module-native-protocol-unix socket=/tmp/pulse-native auth-anonymous=1" \
+    --load="module-pipe-sink sink_name=x_svelte_sink file=$AUDIO_FIFO format=s16le rate=48000 channels=2 use_system_clock_for_timing=yes" \
+    -n >/dev/null 2>&1 || true
+fi
+
 # Ensure Wine environment is ready if not pre-initialized
 if [ ! -d "${WINEPREFIX:-$HOME/.wine}" ]; then
   echo "[entrypoint] Initializing Wine prefix in ${WINEPREFIX:-$HOME/.wine}..."

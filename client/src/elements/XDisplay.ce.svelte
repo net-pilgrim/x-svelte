@@ -8,6 +8,7 @@
       autoConnect: { attribute: 'auto-connect', type: 'String' },
       captureGlobalKeys: { attribute: 'capture-global-keys', type: 'String' },
       autoPrint: { attribute: 'auto-print', type: 'String' },
+      audio: { attribute: 'audio', type: 'String' },
     },
   }}
 />
@@ -22,6 +23,7 @@
     autoConnect?: boolean | string;
     captureGlobalKeys?: boolean | string;
     autoPrint?: boolean | string;
+    audio?: boolean | string;
   }
 
   let {
@@ -30,6 +32,7 @@
     autoConnect,
     captureGlobalKeys,
     autoPrint,
+    audio,
   }: Props = $props();
 
   let displayRef = $state<ReturnType<typeof Display> | null>(null);
@@ -82,6 +85,14 @@
   export function getSessionInfo(): StoredHostSession | null {
     return displayRef?.getSessionInfo() ?? null;
   }
+
+  export function setAudioMuted(muted: boolean) {
+    displayRef?.setAudioMuted(muted);
+  }
+
+  export function isAudioMuted(): boolean {
+    return displayRef?.isAudioMuted() ?? false;
+  }
 </script>
 
 <Display
@@ -91,6 +102,7 @@
   autoConnect={toBool(autoConnect, true)}
   captureGlobalKeys={toBool(captureGlobalKeys, false)}
   autoPrint={toBool(autoPrint, true)}
+  audio={toBool(audio, true)}
   onconnect={() => emit('x11-connect')}
   ondisconnect={() => emit('x11-disconnect')}
   onwindowschange={(windows) => emit('x11-windows', { windows })}

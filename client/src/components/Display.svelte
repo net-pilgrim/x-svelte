@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack, type Snippet } from 'svelte';
   import { X11Server, type StoredHostSession } from '../x11/server.svelte';
+  import { X11AudioClient, deriveAudioWsUrl } from '../x11/audio';
   import type { X11Window } from '../x11/types';
   import Window from './Window.svelte';
 
@@ -30,6 +31,7 @@
     autoConnect?: boolean;
     captureGlobalKeys?: boolean;
     autoPrint?: boolean;
+    audio?: boolean;
     class?: string;
     children?: Snippet;
     onconnect?: () => void;
@@ -50,6 +52,7 @@
     autoConnect = true,
     captureGlobalKeys = false,
     autoPrint = true,
+    audio = true,
     class: className = '',
     children,
     onconnect,
@@ -66,6 +69,16 @@
   const initialServer = untrack(() => externalServer);
   const ownsServer = !initialServer;
   const server = initialServer ?? new X11Server();
+  const audioClient = new X11AudioClient();
+  let audioMuted = $state(false);
+  let audioUnlocked = $state(false);
+  let audioConnected = $state(false);
+
+  audioClient.onStateChange = () => {
+    audioMuted = audioClient.muted;
+    audioUnlocked = audioClient.unlocked;
+    audioConnected = audioClient.connected;
+  };
 
   let displayEl = $state<HTMLElement | null>(null);
   let imeInputEl = $state<HTMLTextAreaElement | null>(null);
@@ -185,6 +198,7 @@
 
   export function disconnect() {
     connectGeneration++;
+    audioClient.disconnect();
     server.disconnect();
   }
 
@@ -222,6 +236,31 @@
     return server.getSessionInfo();
   }
 
+  export function setAudioMuted(muted: boolean) {
+    audioClient.setMuted(muted);
+    if (!muted && audio && server.connected) {
+      audioClient.connect(deriveAudioWsUrl(server.getResolvedWsUrl()), server.getSessionId());
+    }
+  }
+
+  export function isAudioMuted(): boolean {
+    return audioMuted;
+  }
+
+  export function isAudioUnlocked(): boolean {
+    return audioUnlocked;
+  }
+
+  export function isAudioConnected(): boolean {
+    return audioConnected;
+  }
+
+  export function unlockAudio() {
+    if (audio && !audioMuted) {
+      void audioClient.unlock();
+    }
+  }
+
   $effect(() => {
     const nextApiBase = apiBase;
     const nextWsUrl = wsUrl;
@@ -238,11 +277,20 @@
     if (wasConnectedNow) {
       server.flushSession();
     }
+    audioClient.disconnect();
     server.disconnect();
     server.resetState();
     syncMetrics();
     if (nextAutoConnect || wasConnectedNow) {
       void connect();
+    }
+  });
+
+  $effect(() => {
+    if (audio && server.connected && !audioMuted) {
+      audioClient.connect(deriveAudioWsUrl(server.getResolvedWsUrl()), server.getSessionId());
+    } else {
+      audioClient.disconnect();
     }
   });
 
@@ -291,6 +339,9 @@
     server.apiBase = apiBase;
     server.wsUrl = wsUrl;
     server.autoPrint = autoPrint;
+    server.onBell = (percent) => {
+      if (audio) audioClient.playBell(percent);
+    };
     activeEndpointKey = `${apiBase}|${wsUrl}`;
     isMounted = true;
 
@@ -336,6 +387,8 @@
     return () => {
       ro?.disconnect();
       window.removeEventListener('paste', handlePaste);
+      server.onBell = undefined;
+      audioClient.destroy();
       if (ownsServer) {
         server.destroy();
       }
@@ -344,6 +397,9 @@
 
   function handleKeyDown(e: KeyboardEvent) {
     if (!captureGlobalKeys && !isFocusedWithinDisplay()) return;
+    if (audio && !audioMuted && !audioUnlocked) {
+      void audioClient.unlock();
+    }
     if (isEditableTarget(e)) return;
     if (isComposing || e.isComposing || e.key === 'Process' || e.key === 'Dead' || e.key === 'Unidentified' || e.keyCode === 229) {
       lastKeydownHandled = false;
@@ -431,6 +487,9 @@
       ? (typeof e.composedPath === 'function' ? e.composedPath().includes(displayEl) : displayEl.contains(e.target as Node))
       : false;
     hasFocus = insideDisplay;
+    if (insideDisplay && audio && !audioMuted && !audioUnlocked) {
+      void audioClient.unlock();
+    }
     if (displayEl) {
       const rect = displayEl.getBoundingClientRect();
       server.workspaceRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };

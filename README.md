@@ -58,6 +58,11 @@ X-Svelte turns any modern web browser into a full-featured X11 display server ca
 - **Multi-Format PDF Normalization**: Accepts native **PDF**, **PostScript** (converted via Ghostscript `gs`), and **plain text** (automatically wrapped into a valid multi-page PDF).
 - **Instant Browser Print Dialog**: Pushes a `MsgPrintJob` event over WebSocket, displays a print toast in the desktop UI, and opens the PDF via session-authenticated `/api/print/<id>` to trigger the browser's native print dialog or PDF viewer.
 
+### 🔊 Sound Forwarding (PulseAudio + Dedicated `/ws/audio`)
+- **Headless PulseAudio + ALSA Bridge**: Runs `pulseaudio` with `module-pipe-sink` (48 kHz stereo `s16le` FIFO) and `/etc/asound.conf` ALSA-to-Pulse routing, capturing audio from Linux apps, ONLYOFFICE, and Wine 11 (`winepulse.drv`).
+- **Dedicated Real-Time Transport (`/ws/audio`)**: Streams 20 ms silence-gated PCM frames over a separate WebSocket (isolated from the X11 WAL/backpressure channel) with non-blocking frame drops to prevent latency drift.
+- **Zero-Dependency `AudioWorklet` + X11 Bell**: Plays PCM via an inline `AudioWorklet` ring buffer with autoplay unlock on first user interaction, a taskbar mute toggle (`🔊`/`🔇`), and Web Audio X11/XKB Bell synthesis.
+
 ### 🍷 Wine 11 Windows Application Support
 - Pre-initialized **Wine 11** (`wine-devel` 64-bit in `Dockerfile`; multiarch 32/64-bit in `Dockerfile.go`) runtime for instant, prompt-free startup.
 - Handles Wine's multi-threaded X11 client connections, per-client event masks, synthetic `ConfigureNotify` framing offsets (ICCCM §4.1.5), modal menu grabs, clipboard sync, shared `My Documents`, and CUPS/IPP printing.
@@ -326,12 +331,16 @@ winecfg &
 | `-static` | — | `../../client/dist` | Path to built Svelte 5 frontend assets. |
 | `-files-dir` | `X_SVELTE_FILES_DIR` | `~/files` | Root directory for browser file uploads/downloads. |
 | `-allowed-origins` | `X_SVELTE_ALLOWED_ORIGINS` | *(same-origin + loopback)* | Comma-separated extra allowed `Origin` values for WebSocket/API calls. |
+| `-audio-fifo` | `X_SVELTE_AUDIO_FIFO` | `/tmp/x-svelte-audio.pcm` | PulseAudio `module-pipe-sink` PCM FIFO path (set empty to disable audio forwarding). |
+| `-audio-rate` | — | `48000` | PCM audio sample rate in Hz streamed on `/ws/audio`. |
+| `-audio-channels` | — | `2` | PCM audio channel count (`1` mono, `2` stereo). |
 
 ### 5. HTTP & WebSocket Endpoints
 
 | Endpoint | Method(s) | Description |
 | :--- | :--- | :--- |
-| `/ws` | `GET` (WS) | Binary X11 multiplexer WebSocket (`?compress=zstd` enables Zstandard framing). |
+| `/ws` | `GET` (WS) | Binary X11 multiplexer WebSocket (`?compress=zstd` enables Zstandard framing; supports `x-svelte-sid.<hex>` subprotocol session restore). |
+| `/ws/audio` | `GET` (WS) | Dedicated real-time binary PCM audio stream (`[0x01][rate u16 BE][ch u8][s16le...]`, 20 ms silence-gated frames). |
 | `/api/session` | `GET` | Issues/validates `x_svelte_sid` cookie and reports active session, checkpoint, and WAL status. |
 | `/api/status` | `GET` | Returns display number, connected browser count, X11 client count, checkpoint seq, and WAL size. |
 | `/api/launch?app=<id>` | `GET` | Launches an allowlisted X11, OpenGL, Tcl/Tk, or Wine application on `DISPLAY=:<N>`. |
@@ -485,6 +494,7 @@ x-svelte/
 │       │   └── index.ts            # Elements library entry -> dist/x-svelte-elements.js
 │       └── x11/
 │           ├── server.svelte.ts    # Core X11 state machine, WAL/checkpointing, zstd, input, clipboard
+│           ├── audio.ts            # Dedicated /ws/audio PCM AudioWorklet player & X11 Bell synth
 │           ├── buffer.ts           # Endian-aware BinaryReader & BinaryWriter
 │           ├── protocol.ts         # Opcodes, event codes, 32-byte & generic event serializers
 │           ├── render.ts           # Canvas 2D rasterizer (Arcs, Polygons, Text, PutImage)
@@ -509,6 +519,7 @@ x-svelte/
 ├── server/
 │   └── go/                         # Go Multiplexing Bridge Daemon
 │       ├── main.go                 # X11 TCP/UNIX <-> WS hub, WAL/checkpoint, zstd, REST & file APIs
+│       ├── audio.go                # PulseAudio pipe-sink FIFO reader & silence-gated /ws/audio streamer
 │       ├── putimage.go             # Adaptive JPEG PutImage encoder & GLX SwapBuffers detector
 │       ├── ipp.go                  # Built-in RFC 8010/8011 Virtual IPP PDF printer (port 6631)
 │       └── main_test.go            # Comprehensive Go bridge test suite
