@@ -72,6 +72,90 @@ import {
   renderPutImage,
 } from './render';
 
+export interface StoredWindowProcess {
+  id: number;
+  clientId: number;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  minimized: boolean;
+  maximized: boolean;
+}
+
+export interface StoredHostSession {
+  wsUrl: string;
+  apiBase: string;
+  sessionId: string;
+  updatedAt: number;
+  clientIds: number[];
+  launchedApps: string[];
+  windows: StoredWindowProcess[];
+}
+
+const SESSION_STORAGE_PREFIX = 'x_svelte_session:';
+const WS_SESSION_PROTOCOL_PREFIX = 'x-svelte-sid.';
+
+export function normalizeWsSessionUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl, typeof window !== 'undefined' ? window.location.href : 'http://localhost');
+    u.searchParams.delete('compress');
+    const qs = u.searchParams.toString();
+    return `${u.protocol}//${u.host}${u.pathname}${qs ? '?' + qs : ''}`;
+  } catch {
+    return rawUrl.replace(/[?&]compress=[^&]*/g, '').replace(/\?$/, '');
+  }
+}
+
+function generateSessionIdHex(): string {
+  const bytes = new Uint8Array(32);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function isValidHexSessionId(sid: unknown): sid is string {
+  return typeof sid === 'string' && sid.length >= 16 && sid.length <= 128 && /^[0-9a-f]+$/i.test(sid);
+}
+
+export function listStoredHostSessions(): StoredHostSession[] {
+  if (typeof sessionStorage === 'undefined') return [];
+  const out: StoredHostSession[] = [];
+  try {
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (!k || !k.startsWith(SESSION_STORAGE_PREFIX)) continue;
+      const raw = sessionStorage.getItem(k);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as StoredHostSession;
+      if (parsed && parsed.wsUrl && isValidHexSessionId(parsed.sessionId)) {
+        out.push(parsed);
+      }
+    }
+  } catch {}
+  return out.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function clearStoredHostSession(wsUrl?: string) {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    if (wsUrl) {
+      sessionStorage.removeItem(SESSION_STORAGE_PREFIX + normalizeWsSessionUrl(wsUrl));
+      return;
+    }
+    const keys: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k && k.startsWith(SESSION_STORAGE_PREFIX)) keys.push(k);
+    }
+    for (const k of keys) sessionStorage.removeItem(k);
+  } catch {}
+}
+
 export class X11Server implements IX11ServerContext {
   private opcodeRegistry: OpcodeRegistry = createDefaultOpcodeRegistry();
   public bandwidth = $state({ rxBps: 0, txBps: 0, rxTotal: 0, txTotal: 0 });
@@ -219,6 +303,9 @@ export class X11Server implements IX11ServerContext {
   public wsUrl = '';
   public autoPrint = true;
   private _activeWsUrl = '';
+  private _sessionKeyUrl = '';
+  private _sessionId = '';
+  private _launchedApps: string[] = [];
   private _onPageHide = () => this.flushSession();
   private _onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') this.flushSession();
@@ -603,6 +690,88 @@ export class X11Server implements IX11ServerContext {
     return `${proto}//${host}${portPart}/ws`;
   }
 
+  private loadOrCreateHostSession(normalizedUrl: string): StoredHostSession {
+    if (typeof sessionStorage !== 'undefined') {
+      try {
+        const raw = sessionStorage.getItem(SESSION_STORAGE_PREFIX + normalizedUrl);
+        if (raw) {
+          const parsed = JSON.parse(raw) as StoredHostSession;
+          if (parsed && isValidHexSessionId(parsed.sessionId)) {
+            this._sessionKeyUrl = normalizedUrl;
+            this._sessionId = parsed.sessionId;
+            this._launchedApps = Array.isArray(parsed.launchedApps) ? parsed.launchedApps.slice(0, 20) : [];
+            return parsed;
+          }
+        }
+      } catch {}
+    }
+    this._sessionKeyUrl = normalizedUrl;
+    this._sessionId = generateSessionIdHex();
+    this._launchedApps = [];
+    const created: StoredHostSession = {
+      wsUrl: normalizedUrl,
+      apiBase: this.apiBase,
+      sessionId: this._sessionId,
+      updatedAt: Date.now(),
+      clientIds: [],
+      launchedApps: [],
+      windows: [],
+    };
+    this.saveHostSession(created);
+    return created;
+  }
+
+  private saveHostSession(entry: StoredHostSession) {
+    if (typeof sessionStorage === 'undefined' || !entry.wsUrl) return;
+    try {
+      sessionStorage.setItem(SESSION_STORAGE_PREFIX + entry.wsUrl, JSON.stringify(entry));
+    } catch {}
+  }
+
+  public getSessionInfo(): StoredHostSession | null {
+    const keyUrl = this._sessionKeyUrl || normalizeWsSessionUrl(this.resolveWsUrl());
+    if (!keyUrl) return null;
+    if (!this._sessionId) {
+      return this.loadOrCreateHostSession(keyUrl);
+    }
+    const windows: StoredWindowProcess[] = [];
+    for (const w of this.windows.values()) {
+      if (!w.isTopLevel || !w.mapped || w.overrideRedirect || (w.width <= 1 && w.height <= 1)) continue;
+      windows.push({
+        id: w.id,
+        clientId: w.clientId,
+        title: w.title,
+        x: w.x,
+        y: w.y,
+        width: w.width,
+        height: w.height,
+        minimized: Boolean(w.minimized),
+        maximized: Boolean(w.maximized),
+      });
+    }
+    return {
+      wsUrl: keyUrl,
+      apiBase: this.apiBase,
+      sessionId: this._sessionId,
+      updatedAt: Date.now(),
+      clientIds: Array.from(this.clients.keys()),
+      launchedApps: this._launchedApps.slice(),
+      windows,
+    };
+  }
+
+  public persistHostSession() {
+    const info = this.getSessionInfo();
+    if (info) this.saveHostSession(info);
+  }
+
+  public recordLaunchedApp(app: string) {
+    const name = app.trim();
+    if (!name) return;
+    this._launchedApps = [name, ...this._launchedApps.filter((a) => a !== name)].slice(0, 20);
+    this.persistHostSession();
+  }
+
   public resetState() {
     if (this._ackTimer) {
       clearTimeout(this._ackTimer);
@@ -661,6 +830,7 @@ export class X11Server implements IX11ServerContext {
     }
 
     const baseUrl = this.resolveWsUrl(wsUrl);
+    const normalizedKey = normalizeWsSessionUrl(baseUrl);
     const url = baseUrl.includes('compress=')
       ? baseUrl
       : `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}compress=zstd`;
@@ -676,10 +846,11 @@ export class X11Server implements IX11ServerContext {
       this.resetState();
     }
 
+    const hostSession = this.loadOrCreateHostSession(normalizedKey);
     this._activeWsUrl = url;
     this.addLog(`Connecting to bridge WebSocket: ${url}`, 'info');
 
-    const socket = new WebSocket(url);
+    const socket = new WebSocket(url, [`${WS_SESSION_PROTOCOL_PREFIX}${hostSession.sessionId}`]);
     this.ws = socket;
     this.ws.binaryType = 'arraybuffer';
 
@@ -909,6 +1080,7 @@ export class X11Server implements IX11ServerContext {
         this.notifyGeomChange();
         this.sendWalAck();
         this.exposeAllMappedWindows();
+        this.persistHostSession();
         this.addLog(
           `Session restored (walSeq=${frame.currentWalSeq}, clients=${this.clients.size}, windows=${this.windows.size})`,
           'info'
@@ -1036,6 +1208,7 @@ export class X11Server implements IX11ServerContext {
   }
 
   public flushSession() {
+    this.persistHostSession();
     this.sendWalAck();
     this.sendCheckpoint(true);
   }
@@ -1135,10 +1308,7 @@ export class X11Server implements IX11ServerContext {
       supportsWmTakeFocus: w.supportsWmTakeFocus,
       transientFor: w.transientFor,
       zIndex: w.zIndex,
-      canvasUrl:
-        w.isTopLevel && w.width > 1 && w.height > 1 && w.canvas && typeof w.canvas.toDataURL === 'function'
-          ? w.canvas.toDataURL('image/png')
-          : undefined,
+      // shortcut: omit window canvas PNGs so checkpoints stay process/protocol-only and windows repaint live via Expose on reconnect; draw-once apps ignoring Expose stay blank until interacted with
     }));
 
     const pixmaps = Array.from(this.pixmaps.values()).map((p) => ({
@@ -1365,6 +1535,9 @@ export class X11Server implements IX11ServerContext {
       });
       if (w.canvasUrl) {
         imageLoads.push(this.drawDataUrlToCanvas(ctx, w.canvasUrl));
+      } else if (w.backgroundPixel !== undefined && !w.shaped && !w.overrideRedirect) {
+        ctx.fillStyle = pixelToHex(w.backgroundPixel);
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
       }
     }
 

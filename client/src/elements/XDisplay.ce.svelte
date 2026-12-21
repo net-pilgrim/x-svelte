@@ -14,7 +14,7 @@
 
 <script lang="ts">
   import Display, { type PrintJobSummary, type X11WindowSummary } from '../components/Display.svelte';
-  import type { X11Server } from '../x11/server.svelte';
+  import type { StoredHostSession, X11Server } from '../x11/server.svelte';
 
   interface Props {
     wsUrl?: string;
@@ -77,6 +77,10 @@
 
   export function getWindows(): X11WindowSummary[] {
     return displayRef?.getWindows() ?? [];
+  }
+
+  export function getSessionInfo(): StoredHostSession | null {
+    return displayRef?.getSessionInfo() ?? null;
   }
 </script>
 

@@ -64,6 +64,75 @@ func TestSessionCookieAndOriginChecks(t *testing.T) {
 	}
 }
 
+func TestWebSocketSubprotocolSessionRestore(t *testing.T) {
+	origHub := hub
+	hub = newHub()
+	defer func() { hub = origHub }()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", handleWS)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	sid := strings.Repeat("a1", 32) // 64 hex chars
+	proto := wsSessionProtocolPrefix + sid
+
+	dialer := websocket.Dialer{Subprotocols: []string{proto}}
+	headers := http.Header{"Origin": []string{srv.URL}}
+
+	ws1, resp1, err := dialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatalf("first WS dial failed: %v", err)
+	}
+	if resp1.Header.Get("Sec-WebSocket-Protocol") != proto {
+		t.Fatalf("expected echoed subprotocol %q, got %q", proto, resp1.Header.Get("Sec-WebSocket-Protocol"))
+	}
+
+	// Send checkpoint without any cookie
+	cpPayload := []byte(`{"v":1,"windows":[]}`)
+	cpPkt := make([]byte, 9+len(cpPayload))
+	cpPkt[0] = MsgCheckpoint
+	binary.BigEndian.PutUint64(cpPkt[1:9], 1)
+	copy(cpPkt[9:], cpPayload)
+	if err := ws1.WriteMessage(websocket.BinaryMessage, cpPkt); err != nil {
+		t.Fatalf("write checkpoint failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	_ = ws1.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	// Reconnect using same subprotocol (no cookie) -> must receive MsgRestore + MsgRestoreDone
+	ws2, _, err := dialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatalf("second WS dial failed: %v", err)
+	}
+
+	_ = ws2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, msg1, err := ws2.ReadMessage()
+	if err != nil || len(msg1) == 0 || msg1[0] != MsgRestore {
+		_ = ws2.Close()
+		t.Fatalf("expected MsgRestore on reconnect, got err=%v msg=%v", err, msg1)
+	}
+	_, msg2, err := ws2.ReadMessage()
+	if err != nil || len(msg2) == 0 || msg2[0] != MsgRestoreDone {
+		_ = ws2.Close()
+		t.Fatalf("expected MsgRestoreDone on reconnect, got err=%v msg=%v", err, msg2)
+	}
+	_ = ws2.Close()
+	// Wait for handleWS goroutine to finish unregisterBrowser before defer restores global hub
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		hub.mu.Lock()
+		n := len(hub.browserConns)
+		hub.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestSessionRestoreCheckpointAndWAL(t *testing.T) {
 	origHub := hub
 	hub = newHub()

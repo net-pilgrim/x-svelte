@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, type Snippet } from 'svelte';
-  import { serverState, type X11Server } from '../x11/server.svelte';
+  import { serverState, type StoredHostSession, type X11Server } from '../x11/server.svelte';
   import { KEYBOARD_LAYOUTS } from '../x11/keysyms';
   import type { X11Window } from '../x11/types';
   import Display, { type PrintJobSummary, type X11WindowSummary } from './Display.svelte';
@@ -373,6 +373,10 @@
 
   export function getWindows(): X11WindowSummary[] {
     return displayRef?.getWindows() ?? [];
+  }
+
+  export function getSessionInfo(): StoredHostSession | null {
+    return server.getSessionInfo();
   }
 
   export function toggleAppDrawer(open?: boolean) {

@@ -143,12 +143,26 @@ func isValidSessionID(sid string) bool {
 	return err == nil
 }
 
+const wsSessionProtocolPrefix = "x-svelte-sid."
+
 func readSessionCookie(r *http.Request) string {
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || !isValidSessionID(c.Value) {
 		return ""
 	}
 	return c.Value
+}
+
+func readSessionProtocol(r *http.Request) (string, string) {
+	for _, p := range websocket.Subprotocols(r) {
+		if strings.HasPrefix(p, wsSessionProtocolPrefix) {
+			candidate := strings.TrimPrefix(p, wsSessionProtocolPrefix)
+			if isValidSessionID(candidate) {
+				return candidate, p
+			}
+		}
+	}
+	return "", ""
 }
 
 func ensureSessionCookie(w http.ResponseWriter, r *http.Request) string {
@@ -708,12 +722,20 @@ func handleX11Connection(conn net.Conn) {
 
 func handleWS(w http.ResponseWriter, r *http.Request) {
 	sessionID := readSessionCookie(r)
+	protoSID, selectedProto := readSessionProtocol(r)
+	if sessionID == "" {
+		sessionID = protoSID
+	}
 	useZstd := strings.EqualFold(r.URL.Query().Get("compress"), "zstd")
 	up := upgrader
 	if useZstd {
 		up = upgraderZstd
 	}
-	ws, err := up.Upgrade(w, r, nil)
+	var respHeader http.Header
+	if selectedProto != "" {
+		respHeader = http.Header{"Sec-WebSocket-Protocol": []string{selectedProto}}
+	}
+	ws, err := up.Upgrade(w, r, respHeader)
 	if err != nil {
 		log.Printf("[WS] Upgrade error: %v", err)
 		return

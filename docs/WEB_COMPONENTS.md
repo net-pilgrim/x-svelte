@@ -64,6 +64,7 @@ npm run build:elements  # builds only dist/x-svelte-elements.js
 - `focusWindow(id: number): void` — Restore (if minimized) and focus an X11 window.
 - `focusInput(): void` — Focus the hidden IME/keyboard capture input.
 - `getWindows(): X11WindowSummary[]` — Snapshot of current mapped windows (`id`, `title`, `x`, `y`, `width`, `height`, `minimized`, `maximized`, `active`).
+- `getSessionInfo(): StoredHostSession | null` — Lightweight process/session metadata persisted in `sessionStorage` for the current `ws-url` (`sessionId`, `clientIds`, `launchedApps`, `windows` — no rendered pixels).
 - `getServer(): X11Server` — Access the underlying `X11Server` instance.
 
 ### Events
@@ -158,9 +159,10 @@ Exposed CSS shadow parts on `<x-svelte-shell>`: `::part(dock)`, `::part(workspac
 
 ---
 
-## Auth & Reverse-Proxy Notes (Self-Hosted)
+## Auth, Host Switching & Session Persistence
 
 - **Same-origin deployment (recommended):** Serve your host portal and X-Svelte behind the same Ingress/reverse proxy (e.g. `https://portal.corp.internal/` and `https://portal.corp.internal/x11/` with `api-base="/x11"`). SSO/OIDC cookies and X-Svelte's `HttpOnly` session cookie (`x_svelte_sid`) flow automatically with zero CORS or token-passing glue.
+- **Per-host `sessionStorage` persistence (no rendered pixels):** Each host's lightweight session & process info (`sessionId`, `clientIds`, `launchedApps`, and mapped window metadata) is stored in `sessionStorage` keyed on the normalized `ws-url` (`x_svelte_session:<wsUrl>`). On WebSocket connect, `sessionId` is also sent via `Sec-WebSocket-Protocol: x-svelte-sid.<id>` so `x11-bridge` restores running X11 processes even across hostnames/ports without shared cookies. Window canvas PNGs are omitted from checkpoints — reconnected windows repaint live via X11 `Expose`. Use `listStoredHostSessions()` from `/x-svelte-elements.js` to inspect cached host sessions in a multi-host sidebar.
 - **Keyboard focus safety:** Keep `capture-global-keys="false"` (the default) when embedding `<x-svelte-display>` or `<x-svelte-shell>` inside a larger app so host inputs and shortcuts keep working. Only set `capture-global-keys="true"` when X-Svelte owns the full viewport.
 
 ---

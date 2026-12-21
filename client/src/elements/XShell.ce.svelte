@@ -23,7 +23,7 @@
   import Desktop from '../components/Desktop.svelte';
   import type { PrintJobSummary, X11WindowSummary } from '../components/Display.svelte';
   import type { WMConfig } from '../config/wm-config';
-  import { X11Server } from '../x11/server.svelte';
+  import { X11Server, type StoredHostSession } from '../x11/server.svelte';
 
   interface Props {
     wsUrl?: string;
@@ -111,6 +111,10 @@
 
   export function getWindows(): X11WindowSummary[] {
     return desktopRef?.getWindows() ?? [];
+  }
+
+  export function getSessionInfo(): StoredHostSession | null {
+    return desktopRef?.getSessionInfo() ?? null;
   }
 
   export function toggleAppDrawer(open?: boolean) {

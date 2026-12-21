@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack, type Snippet } from 'svelte';
-  import { X11Server } from '../x11/server.svelte';
+  import { X11Server, type StoredHostSession } from '../x11/server.svelte';
   import type { X11Window } from '../x11/types';
   import Window from './Window.svelte';
 
@@ -193,6 +193,7 @@
       credentials: 'same-origin',
     });
     if (!res.ok) throw new Error(await res.text());
+    server.recordLaunchedApp(app);
     return res.json();
   }
 
@@ -215,6 +216,10 @@
 
   export function getWindows(): X11WindowSummary[] {
     return summarizeWindows(topLevelWindows);
+  }
+
+  export function getSessionInfo(): StoredHostSession | null {
+    return server.getSessionInfo();
   }
 
   $effect(() => {
@@ -274,6 +279,9 @@
     const key = summary.map((w) => `${w.id}:${w.title}:${w.minimized}:${w.maximized}:${w.active}`).join('|');
     if (key !== lastWindowsKey) {
       lastWindowsKey = key;
+      if (untrack(() => server.connected)) {
+        server.persistHostSession();
+      }
       onwindowschange?.(summary);
     }
   });
