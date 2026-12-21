@@ -65,6 +65,19 @@ func TestSessionCookieAndOriginChecks(t *testing.T) {
 	if !checkOriginFor(devReq, nil) {
 		t.Fatal("expected loopback dev Origin to be allowed")
 	}
+
+	// Default -static falls back to installed package path when dev path is absent
+	devDir := t.TempDir()
+	installedDir := t.TempDir()
+	if got := resolveStaticDir("", devDir, installedDir); got != devDir {
+		t.Fatalf("expected existing dev dir %q, got %q", devDir, got)
+	}
+	if got := resolveStaticDir("", filepath.Join(devDir, "missing"), installedDir); got != installedDir {
+		t.Fatalf("expected fallback to installed static dir %q, got %q", installedDir, got)
+	}
+	if got := resolveStaticDir("/nonexistent/explicit", devDir, installedDir); got != "/nonexistent/explicit" {
+		t.Fatalf("explicit -static flag must not be overridden, got %q", got)
+	}
 }
 
 func TestWebSocketSubprotocolSessionRestore(t *testing.T) {

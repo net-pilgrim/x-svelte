@@ -1299,6 +1299,23 @@ func registerFileRoutes(mux *http.ServeMux, filesRoot string, checkSameOrigin fu
 	})
 }
 
+const (
+	defaultStaticDir   = "../../client/dist"
+	installedStaticDir = "/usr/share/x-svelte/dist"
+)
+
+func resolveStaticDir(configured, devDefault, installedDefault string) string {
+	if configured != "" {
+		return configured
+	}
+	for _, candidate := range []string{devDefault, installedDefault} {
+		if fi, err := os.Stat(candidate); err == nil && fi.IsDir() {
+			return candidate
+		}
+	}
+	return devDefault
+}
+
 func main() {
 	defaultBind := os.Getenv("X_SVELTE_BIND")
 	if defaultBind == "" {
@@ -1308,7 +1325,7 @@ func main() {
 	wsPort := flag.Int("ws-port", 6080, "HTTP/WebSocket port")
 	displayNum := flag.Int("display", 10, "X11 display number (port 6000 + display)")
 	ippPort := flag.Int("ipp-port", 6631, "Virtual IPP PDF printer port (0 to disable)")
-	staticDir := flag.String("static", "../../client/dist", "Path to client static files")
+	staticDir := flag.String("static", "", "Path to client static files (default: ../../client/dist or /usr/share/x-svelte/dist)")
 	filesDirFlag := flag.String("files-dir", os.Getenv("X_SVELTE_FILES_DIR"), "Root directory for browser file upload/download (default: ~/files)")
 	allowedOriginsFlag := flag.String("allowed-origins", os.Getenv("X_SVELTE_ALLOWED_ORIGINS"), "Comma-separated extra allowed Origins for WebSocket/API")
 	defaultAudioFIFO := os.Getenv("X_SVELTE_AUDIO_FIFO")
@@ -1336,7 +1353,7 @@ func main() {
 	app := newBridgeApp(BridgeConfig{
 		DisplayNum:     *displayNum,
 		IPPPort:        *ippPort,
-		StaticDir:      *staticDir,
+		StaticDir:      resolveStaticDir(*staticDir, defaultStaticDir, installedStaticDir),
 		FilesRoot:      filesRoot,
 		AllowedOrigins: allowedOrigins,
 		AudioRate:      *audioRateFlag,
