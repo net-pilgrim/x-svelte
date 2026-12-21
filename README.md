@@ -1,82 +1,84 @@
 # X-Svelte: In-Browser X11 Display Server via WebSocket
 
-An in-browser, network-transparent **X11 Release 6/7 Display Server** written in **TypeScript** and **Svelte 5**, powered by a high-performance multiplexing bridge daemon implemented in **Go**.
+An in-browser **X11 Release 6/7 display server** written in **TypeScript** and **Svelte 5**, paired with a **Go** WebSocket multiplexing bridge daemon.
 
-X-Svelte turns any modern web browser into a full-featured X11 display server capable of running standard Linux graphical applications (`xterm`, `xeyes`, `xcalc`, `xgc`, `oneko`, Tcl/Tk `wish`), full native desktop suites (**ONLYOFFICE Desktop Editors**), hardware-accelerated 3D OpenGL applications (`glxgears` via Indirect GLX → WebGL2), and native Windows GUI applications through **Wine 11** (`notepad.exe`, `winemine.exe`, `wordpad.exe`, `winecfg.exe`, `winefile.exe`, `regedit.exe`)—all with **PulseAudio sound forwarding**, **virtual IPP PDF printing**, **bidirectional clipboard & file transfer**, and **embeddable white-label Web Components** (`<x-svelte-display>` / `<x-svelte-shell>`).
+X-Svelte implements a working subset of the X11 server directly inside a web browser, without running `Xorg` or `Xvfb` on the server. It can run standard Linux X11 applications (`xterm`, `xeyes`, `xcalc`, `xgc`, `oneko`, Tcl/Tk `wish`), heavier Qt/CEF desktop apps such as **ONLYOFFICE Desktop Editors**, legacy OpenGL 1.x/2.1 apps (`glxgears` via Indirect GLX → WebGL2), and Windows Win32 apps through **Wine 11** (`notepad.exe`, `winemine.exe`, `wordpad.exe`, `winecfg.exe`, `winefile.exe`, `regedit.exe`). It also includes PulseAudio sound output, a virtual IPP PDF printer, bidirectional clipboard and file transfer, and embeddable Web Components (`<x-svelte-display>` / `<x-svelte-shell>`).
+
+> **Note on performance & scope:** X-Svelte has not been formally benchmarked at scale. Because the X11 wire protocol is round-trip sensitive, responsiveness is best on local or low-latency networks and varies depending on the application toolkit.
 
 > **Guides & Documentation:** [Platform Comparison (`VS.md`)](VS.md) · [Web Components & White-Label Embedding](docs/WEB_COMPONENTS.md) · [Multi-Tenant Kubernetes Architecture](docs/MULTI_TENANT_ARCHITECTURE.md) · [Client Package Guide](client/README.md)
 
 ---
 
-## ✨ Features
+## Features
 
-### 🎨 Graphics, 2D Compositing & WebGL2 3D Rendering
-- **Zero Video Streaming / Native Vector & Raster Drawing**: Unlike VNC or RDP, remote applications send native X11 protocol drawing commands (`PolyPoint`, `PolyLine`, `PolySegment`, `PolyRectangle`, `PolyArc`, `FillPoly`, `PolyFillArc`, `ImageText8/16`, `PutImage`, `CopyArea`), and the browser rasterizes them locally on HTML5 **Canvas 2D** at native resolution with HiDPI (`devicePixelRatio`) awareness.
-- **X11 RENDER v0.10 Extension**: Full support for modern alpha-blended toolkits (Xft, Cairo, GTK, Qt) including all Porter-Duff `PictOp` compositing operators, solid fills, linear and radial gradients, 2D affine transforms, nearest/bilinear filters, trapezoid rasterization, clip rectangles, and client-side anti-aliased glyph sets (`CompositeGlyphs8/16/32`).
-- **3D OpenGL over Indirect GLX → WebGL2**: Offloads OpenGL 1.x / 2.1 indirect GLX streams (`GLX_Render`, `GLX_RenderLarge`, `CreateContext`, `MakeCurrent`, `SwapBuffers`) to a browser **WebGL2** fixed-function executor (`webgl_glx.ts`). Display lists are compiled into cached GPU VBOs with lighting, depth testing, and matrix stacks so 3D apps like `glxgears` (`LIBGL_ALWAYS_INDIRECT=1`) run smoothly on the browser GPU, complemented by server-side ~60Hz `SwapBuffers` frame pacing.
+### Graphics, 2D Compositing & WebGL2 3D Rendering
+- **Native X11 Drawing (No Video Stream)**: Instead of capturing a server framebuffer like VNC or RDP, remote applications send X11 drawing commands (`PolyPoint`, `PolyLine`, `PolySegment`, `PolyRectangle`, `PolyArc`, `FillPoly`, `PolyFillArc`, `ImageText8/16`, `PutImage`, `CopyArea`), and the browser draws them on HTML5 **Canvas 2D** with `devicePixelRatio` awareness.
+- **X11 RENDER v0.10 Extension**: Implements RENDER operations used by Xft, Cairo, GTK, and Qt, including Porter-Duff `PictOp` compositing operators, solid fills, linear and radial gradients, 2D affine transforms, nearest/bilinear filters, trapezoid rasterization, clip rectangles, and client-side anti-aliased glyph sets (`CompositeGlyphs8/16/32`).
+- **Legacy 3D OpenGL over Indirect GLX → WebGL2**: Translates OpenGL 1.x / 2.1 indirect GLX streams (`GLX_Render`, `GLX_RenderLarge`, `CreateContext`, `MakeCurrent`, `SwapBuffers`) to a browser **WebGL2** fixed-function executor (`webgl_glx.ts`). Display lists are cached as VBOs with basic lighting, depth testing, and matrix stacks so apps like `glxgears` (`LIBGL_ALWAYS_INDIRECT=1`) render on the browser GPU, with ~60Hz `SwapBuffers` pacing on the bridge.
 - **Non-Rectangular Shaped Windows (`SHAPE` v1.1)**: Supports window cutout shape masks for irregular windows such as `xeyes` and `oneko`.
 
-### ⚡ Smart Transport Compression & Adaptive Encoding
-- **Zstandard (`zstd`) WebSocket Framing**: Compresses binary WebSocket frames (≥128 bytes) end-to-end using `klauspost/compress/zstd` on the Go bridge and `fzstd` in the browser (`?compress=zstd`), with automatic fallback to per-message deflate.
-- **Adaptive JPEG `PutImage` Acceleration**: The Go bridge inspects large (≥128×128 px) 24/32-bit `ZPixmap` `PutImage` requests with a fast 16×16 entropy and alpha scan:
-  - High-entropy opaque imagery (photos, media, scrolling content) is automatically JPEG-encoded (`MsgImageBlit`) at Q85 (dropping to Q75 during rapid burst updates) when at least 4× smaller than raw pixels.
-  - Low-entropy UI/text and translucent 32-bit ARGB regions (such as GTK CSD drop shadows) remain **100% lossless** via `zstd`.
-- **Live Bandwidth Widget & Wire Protocol Inspector**: Built-in taskbar widget displaying live RX/TX throughput (`↓ / ↑` bytes/sec) and session totals, alongside a toggleable **X11 Protocol Wire Activity** log drawer.
+### Transport Compression & Adaptive Encoding
+- **Zstandard (`zstd`) WebSocket Framing**: Compresses binary WebSocket frames (≥128 bytes) end-to-end using `klauspost/compress/zstd` on the Go bridge and `fzstd` in the browser (`?compress=zstd`), falling back to per-message deflate when not enabled.
+- **Adaptive JPEG `PutImage` Encoding**: The Go bridge inspects large (≥128×128 px) 24/32-bit `ZPixmap` `PutImage` requests with a 16×16 entropy and alpha scan:
+  - High-entropy opaque regions (photos, media, scrolling content) are JPEG-encoded (`MsgImageBlit`) at Q85 (dropping to Q75 during burst updates) when at least 4× smaller than raw pixels.
+  - Low-entropy UI/text and translucent 32-bit ARGB regions (such as GTK CSD shadows) stay lossless via `zstd`.
+- **Bandwidth Widget & Wire Protocol Inspector**: Taskbar widget showing live RX/TX throughput (`↓ / ↑` bytes/sec) and session totals, alongside a toggleable **X11 Protocol Wire Activity** log drawer.
 
-### 🔄 Session Persistence, Checkpointing & Reload Recovery
-- **Survives Page Refreshes & Network Drops**: Disconnecting or refreshing the browser tab does **not** kill running X11 or Wine applications. The Go bridge preserves open X11 client sockets until you reconnect.
-- **Checkpointing + Write-Ahead Log (WAL)**: The browser periodically snapshots X11 server state (windows, pixmaps, canvases, resources) to the bridge (`MsgCheckpoint`). On reconnect, the bridge replays the latest checkpoint followed by any subsequent WAL frames (`MsgRestore` → `MsgWalFrame` → `MsgRestoreDone`) and re-exposes mapped windows.
-- **TCP Backpressure**: Caps the in-memory WAL at 32 MB and enforces an 8 MB in-flight unacknowledged frame window (`MsgAck`), applying TCP backpressure to fast X11 clients when a browser is slow or temporarily disconnected.
-- **Single-Owner Session Enforcement & Cross-Host Restore**: Uses a persistent `HttpOnly`, `SameSite=Lax` cookie (`x_svelte_sid`) plus `Sec-WebSocket-Protocol: x-svelte-sid.<hex>` subprotocol restore (backed by per-host `sessionStorage` metadata) so reconnections and multi-host portal switches preserve running X11 processes even across hostnames/ports. Opening a second tab cleanly supersedes the older tab (WebSocket close code `4001`, showing a **"Take Over Session"** banner), while other browsers are prevented from hijacking an active session (`4003`).
+### Session Persistence, Checkpointing & Reload Recovery
+- **Survives Page Refreshes & Network Drops**: Disconnecting or refreshing the browser tab does not kill running X11 or Wine applications. The Go bridge keeps open X11 client sockets until reconnect.
+- **Checkpointing + Write-Ahead Log (WAL)**: The browser periodically snapshots X11 protocol/window state to the bridge (`MsgCheckpoint`). On reconnect, the bridge replays the latest checkpoint followed by subsequent WAL frames (`MsgRestore` → `MsgWalFrame` → `MsgRestoreDone`) and re-exposes mapped windows.
+- **TCP Backpressure**: Caps the in-memory WAL at 32 MB and enforces an 8 MB in-flight unacknowledged frame window (`MsgAck`), applying TCP backpressure to X11 clients when a browser is slow or temporarily disconnected.
+- **Single-Owner Session Enforcement & Cross-Host Restore**: Uses an `HttpOnly`, `SameSite=Lax` cookie (`x_svelte_sid`) plus `Sec-WebSocket-Protocol: x-svelte-sid.<hex>` subprotocol restore (backed by per-host `sessionStorage` metadata) so reconnects and multi-host switches preserve running X11 processes across hostnames/ports. Opening a second tab supersedes the older tab (WebSocket close code `4001`, showing a **"Take Over Session"** banner), while other browsers are blocked from taking over an active session (`4003`).
 
-### 🪟 Rootless Window Management & Desktop Environment
-- **1:1 Reactive Svelte 5 Window Compositor**: Every top-level X11 window maps to a reactive Svelte 5 component with frosted-glass (`backdrop-filter: blur`) titlebars, focus management, smooth dragging, 8-way edge/corner resizing, maximize/restore, minimize, and ICCCM `WM_DELETE_WINDOW` close handling.
-- **WindowMaker-Style Left Dock**: 48px translucent left-edge dock with rounded tiles, running-app green LED indicators (click to focus an existing window or launch a new instance), and an official Svelte logo **Apps** launcher.
-- **Desktop Right-Click Root Menu & Taskbar**: Context menu for quick app launching, running-state indicators, sanity suite execution, and process termination; bottom taskbar with active window buttons (honoring `_NET_WM_STATE_SKIP_TASKBAR`), keyboard/IME controls, live bandwidth, client/window counts, and clock.
-- **Categorized Application Drawer & Sanity Suite**: Launch 25+ pre-configured Linux, Tcl/Tk, OpenGL, and Wine apps, run custom allowlisted commands, launch the 5-app Sanity Suite (`xlogo`, `xclock`, `xeyes`, `xcalc`, `xterm`), or terminate all running apps at once.
+### Rootless Window Management & Desktop Environment
+- **Svelte 5 Window Compositor**: Each top-level X11 window maps to a Svelte 5 component with frosted-glass (`backdrop-filter: blur`) titlebars, focus management, dragging, 8-way edge/corner resizing, maximize/restore, minimize, and ICCCM `WM_DELETE_WINDOW` close handling.
+- **WindowMaker-Style Left Dock**: 48px translucent left-edge dock with rounded tiles, running-app green LED indicators (click to focus an existing window or launch a new instance), and an **Apps** launcher.
+- **Desktop Right-Click Root Menu & Taskbar**: Context menu for app launching, running-state indicators, sanity suite execution, and process termination; bottom taskbar with active window buttons (honoring `_NET_WM_STATE_SKIP_TASKBAR`), keyboard/IME controls, live bandwidth, client/window counts, and clock.
+- **Categorized Application Drawer & Sanity Suite**: Launch pre-configured Linux, Tcl/Tk, OpenGL, and Wine apps, run custom allowlisted commands, launch the 5-app Sanity Suite (`xlogo`, `xclock`, `xeyes`, `xcalc`, `xterm`), or terminate all running apps at once.
 - **JSON-Driven Customization (`config.json`)**: Declaratively configure pinned dock icons, context menus, categorized app catalogs, and whether to display the initial welcome popup (`"enabled": false`).
-- **Embeddable Web Components & White-Labeling**: Ships native `<x-svelte-display>` (headless embeddable display) and `<x-svelte-shell>` (customizable white-label desktop) custom elements in `/x-svelte-elements.js`, themed with CSS custom properties and slots. See [docs/WEB_COMPONENTS.md](docs/WEB_COMPONENTS.md).
-- **Progressive Web App (PWA)**: Includes `manifest.webmanifest` and a Service Worker (`sw.js`) so X-Svelte can be installed as a standalone desktop/mobile web app with cached static assets and network-first HTML/config loading.
+- **Embeddable Web Components & White-Labeling**: Ships native `<x-svelte-display>` (headless embeddable display) and `<x-svelte-shell>` (customizable desktop shell) custom elements in `/x-svelte-elements.js`, themed with CSS custom properties and slots. See [docs/WEB_COMPONENTS.md](docs/WEB_COMPONENTS.md).
+- **Progressive Web App (PWA)**: Includes `manifest.webmanifest` and a Service Worker (`sw.js`) so X-Svelte can be installed as a standalone web app with cached static assets and network-first HTML/config loading.
 
-### ⌨️ Input, International Keyboards, IME & Smooth Scrolling
+### Input, International Keyboards, IME & Scrolling
 - **XInput2 (XI2) & XKB Support**: Implements XI2 device enumeration, event selection, pointer queries/warping, focus, and device grabs alongside XKB keymap (`GetMap`), state, and controls.
 - **Multi-Layout Keyboard Switcher + Dynamic Unicode Keycodes**: Taskbar dropdown supporting 8 keyboard presets — **Auto (Host OS)**, **English (US)**, **English (UK)**, **German (QWERTZ)**, **French (AZERTY)**, **Spanish (QWERTY)**, **Hebrew (SI-1452)**, and **Russian (ЙЦУКЕН)** — plus dynamic keycode slot binding (`200..250`) with live `MappingNotify` & `XkbMapNotify` broadcasts for arbitrary Unicode characters.
-- **IME & Mobile Keyboard Support**: Dedicated composition textarea and taskbar **⌨️ IME focus button** enabling CJK/dead-key IME text composition and mobile virtual keyboards.
-- **Vertical & Horizontal Wheel / Trackpad Scrolling**: Accumulates smooth pixel/line/page wheel deltas into X11 scroll button presses (`4`/`5` vertical, `6`/`7` horizontal), including delivery to active pointer grabs.
-- **Active Pointer & Keyboard Grabs**: Full support for `GrabPointer`, `UngrabPointer`, `GrabKeyboard`, and `UngrabKeyboard` for dropdown menus, tooltips, and modal dialogs (including Wine menu tracking loops).
+- **IME & Mobile Keyboard Support**: Dedicated composition textarea and taskbar **IME focus button** enabling CJK/dead-key IME text composition and mobile virtual keyboards.
+- **Vertical & Horizontal Wheel / Trackpad Scrolling**: Accumulates pixel/line/page wheel deltas into X11 scroll button presses (`4`/`5` vertical, `6`/`7` horizontal), including delivery to active pointer grabs.
+- **Active Pointer & Keyboard Grabs**: Handles `GrabPointer`, `UngrabPointer`, `GrabKeyboard`, and `UngrabKeyboard` for dropdown menus, tooltips, and modal dialogs (including Wine menu tracking loops).
 
-### 📋 Bidirectional Clipboard (Text, PNG Images & Large INCR)
-- **Host ↔ X11/Wine Sync**: Transfers both **UTF-8 text** and **PNG images (`image/png`)** between the browser clipboard and remote X11/Wine apps via `SetSelectionOwner`, `GetSelectionOwner`, `ConvertSelection`, and `SelectionNotify` (including `Ctrl+V` host paste interception).
+### Bidirectional Clipboard (Text, PNG Images & Large INCR)
+- **Host ↔ X11/Wine Sync**: Transfers **UTF-8 text** and **PNG images (`image/png`)** between the browser clipboard and remote X11/Wine apps via `SetSelectionOwner`, `GetSelectionOwner`, `ConvertSelection`, and `SelectionNotify` (including `Ctrl+V` host paste interception).
 - **Large `INCR` Transfers**: Supports X11 incremental (`INCR`) clipboard transfers up to 16 MB for large documents and screenshots.
-- **Clipboard Manager Drawer**: View and edit synced text, preview synced PNG images, and trigger one-click **Paste from Host**, **Copy to Host**, or **Clear**.
+- **Clipboard Manager Drawer**: View and edit synced text, preview synced PNG images, and trigger **Paste from Host**, **Copy to Host**, or **Clear**.
 
-### 📁 Drag-and-Drop File Transfer Manager
-- **Desktop Drag-and-Drop Upload**: Drop files directly onto the browser desktop workspace (or use the **📁 Files** dock drawer) to upload files (up to 100 MB per request) into the shared transfer directory (`~/files` by default, configurable via `-files-dir` / `X_SVELTE_FILES_DIR`).
+### Drag-and-Drop File Transfer Manager
+- **Desktop Drag-and-Drop Upload**: Drop files onto the desktop workspace (or use the **Files** dock drawer) to upload files (up to 100 MB per request) into the shared transfer directory (`~/files` by default, configurable via `-files-dir` / `X_SVELTE_FILES_DIR`).
 - **Browse, Download & Delete**: Navigate subdirectories, download saved outputs, and remove files through `/api/files`, `/api/files/upload`, and `/api/files/download`.
-- **Wine `My Documents` Integration**: In the Docker container, Wine's `My Documents` folder is automatically symlinked to `~/files`, making uploaded files immediately accessible inside Windows apps like Notepad and Wordpad.
+- **Wine `My Documents` Integration**: In the Docker container, Wine's `My Documents` folder is symlinked to `~/files`, making uploaded files accessible inside Windows apps like Notepad and Wordpad.
 
-### 🖨️ Virtual IPP PDF Printer (Print to Browser)
-- **Built-In IPP 1.1/2.0 & CUPS-Compatible Server**: Listens on port `6631` (`CUPS_SERVER=127.0.0.1:6631`) and serves a virtual printer named `X-Svelte` along with a full PPD file for GTK3, LibreOffice, CUPS clients, and Wine (`winspool.drv`).
-- **Multi-Format PDF Normalization**: Accepts native **PDF**, **PostScript** (converted via Ghostscript `gs`), and **plain text** (automatically wrapped into a valid multi-page PDF).
-- **Instant Browser Print Dialog**: Pushes a `MsgPrintJob` event over WebSocket, displays a print toast in the desktop UI, and opens the PDF via session-authenticated `/api/print/<id>` to trigger the browser's native print dialog or PDF viewer.
+### Virtual IPP PDF Printer (Print to Browser)
+- **Built-In IPP 1.1/2.0 & CUPS-Compatible Server**: Listens on port `6631` (`CUPS_SERVER=127.0.0.1:6631`) and serves a virtual printer named `X-Svelte` along with a PPD file for GTK3, LibreOffice, CUPS clients, and Wine (`winspool.drv`).
+- **Multi-Format PDF Normalization**: Accepts **PDF**, **PostScript** (converted via Ghostscript `gs`), and **plain text** (wrapped into a multi-page PDF).
+- **Browser Print Dialog**: Pushes a `MsgPrintJob` event over WebSocket, displays a print toast in the UI, and serves the PDF via session-authenticated `/api/print/<id>` to open the browser's print dialog or PDF viewer.
 
-### 🔊 Sound Forwarding (PulseAudio + Dedicated `/ws/audio`)
+### Sound Forwarding (PulseAudio + Dedicated `/ws/audio`)
 - **Headless PulseAudio + ALSA Bridge**: Runs `pulseaudio` with `module-pipe-sink` (48 kHz stereo `s16le` FIFO) and `/etc/asound.conf` ALSA-to-Pulse routing, capturing audio from Linux apps, ONLYOFFICE, and Wine 11 (`winepulse.drv`).
-- **Dedicated Real-Time Transport (`/ws/audio`)**: Streams 20 ms silence-gated PCM frames over a separate WebSocket (isolated from the X11 WAL/backpressure channel) with non-blocking frame drops to prevent latency drift.
-- **Zero-Dependency `AudioWorklet` + X11 Bell**: Plays PCM via an inline `AudioWorklet` ring buffer with autoplay unlock on first user interaction, a taskbar mute toggle (`🔊`/`🔇`), and Web Audio X11/XKB Bell synthesis.
+- **Dedicated Audio WebSocket (`/ws/audio`)**: Streams 20 ms silence-gated uncompressed PCM frames over a separate WebSocket (isolated from the X11 WAL/backpressure channel) with non-blocking frame drops to avoid latency buildup.
+- **`AudioWorklet` Player + X11 Bell**: Plays PCM via an inline `AudioWorklet` ring buffer with autoplay unlock on first user interaction, a taskbar mute toggle, and Web Audio X11/XKB Bell synthesis.
 
-### 🍷 Wine 11 & ONLYOFFICE Desktop Support
-- Pre-initialized **Wine 11** (`wine-devel` 64-bit in `Dockerfile`; multiarch 32/64-bit in `Dockerfile.go`) runtime for instant, prompt-free startup of Windows Win32 apps—handling multi-threaded X11 client connections, per-client event masks, synthetic `ConfigureNotify` framing offsets (ICCCM §4.1.5), modal menu grabs, clipboard sync, shared `My Documents`, PulseAudio sound, and CUPS/IPP printing.
-- Pre-installed **ONLYOFFICE Desktop Editors** (native Linux Qt/CEF document, spreadsheet, presentation, and PDF suite) running directly over X-Svelte's X11 + RENDER + adaptive JPEG pipeline without an Xorg server.
+### Wine 11 & ONLYOFFICE Desktop Support
+- Pre-initialized **Wine 11** (`wine-devel` 64-bit in `Dockerfile`; multiarch 32/64-bit in `Dockerfile.go`) runtime for faster startup without first-run prompts—handling multi-threaded X11 client connections, per-client event masks, synthetic `ConfigureNotify` framing offsets (ICCCM §4.1.5), modal menu grabs, clipboard sync, shared `My Documents`, PulseAudio sound, and CUPS/IPP printing.
+- Pre-installed **ONLYOFFICE Desktop Editors** (native Linux Qt/CEF office suite) running over X-Svelte's X11 + RENDER + adaptive JPEG pipeline without an Xorg server.
 
-### 🔒 Security Hardening
+### Security Measures
 - **Loopback Default Bind**: `x11-bridge` binds to `127.0.0.1` by default (override with `-bind` or `X_SVELTE_BIND`).
-- **Origin & CSRF Enforcement**: Validates `Origin` and `Sec-Fetch-Site` on WebSocket upgrades and HTTP API endpoints (`-allowed-origins` / `X_SVELTE_ALLOWED_ORIGINS` for reverse proxies or cross-origin setups).
-- **Sandboxed Operations**: Allowlisted `/api/launch` commands, symlink-escape and path-traversal-proof file transfer root, session-cookie-scoped print PDF endpoints, unprivileged non-root container execution (`appuser`, UID 1000), and automatic zombie child reaping (`PR_SET_CHILD_SUBREAPER`).
+- **Origin & CSRF Checks**: Validates `Origin` and `Sec-Fetch-Site` on WebSocket upgrades and HTTP API endpoints (`-allowed-origins` / `X_SVELTE_ALLOWED_ORIGINS` for reverse proxies or cross-origin setups).
+- **Restricted Operations**: Allowlisted `/api/launch` commands, symlink-escape and path-traversal checks on the file transfer root, session-cookie-scoped print PDF endpoints, unprivileged non-root container execution (`appuser`, UID 1000), and zombie child reaping (`PR_SET_CHILD_SUBREAPER`).
 
 ---
 
-## 🧩 Supported X11 Extensions & Protocols
+## Supported X11 Extensions & Protocols
 
 | Extension / Protocol | Version / Scope | Highlights |
 | :--- | :--- | :--- |
@@ -95,7 +97,7 @@ X-Svelte turns any modern web browser into a full-featured X11 display server ca
 
 ---
 
-## 🏗️ System Architecture
+## System Architecture
 
 ```mermaid
 flowchart TD
@@ -173,7 +175,7 @@ flowchart TD
 
 ---
 
-## 🔄 Wire Protocol & Multiplexing Frames
+## Wire Protocol & Multiplexing Frames
 
 Communication between `x11-bridge` and the browser over `/ws` uses compact binary frames (optionally wrapped in a `MsgZstd` envelope when `?compress=zstd` is active):
 
@@ -233,7 +235,7 @@ sequenceDiagram
 
 ---
 
-## 🪟 Window Lifecycle & Grab State Machine
+## Window Lifecycle & Grab State Machine
 
 ```mermaid
 stateDiagram-v2
@@ -258,16 +260,15 @@ stateDiagram-v2
 
 ---
 
-## ⚡ Quick Start with Docker
+## Quick Start with Docker
 
-Launch the complete stack (Go bridge daemon, Svelte 5 PWA & Web Components bundle, X11 runtime, Mesa GLX utilities, ONLYOFFICE Desktop Editors, Wine 11, PulseAudio sound forwarding, Ghostscript, and virtual IPP PDF printer):
+Launch the stack (Go bridge daemon, Svelte 5 PWA & Web Components bundle, X11 runtime, Mesa GLX utilities, ONLYOFFICE Desktop Editors, Wine 11, PulseAudio sound forwarding, Ghostscript, and virtual IPP PDF printer):
 
 ```bash
 docker compose up --build
 ```
 
-Then open:
-👉 **[http://localhost:6080](http://localhost:6080)**
+Then open **[http://localhost:6080](http://localhost:6080)**.
 
 ### Exposed Ports (Loopback-Bound by Default in `docker-compose.yml`)
 - **`127.0.0.1:6080`**: Web UI, PWA assets, REST APIs, and WebSocket endpoint (`ws://localhost:6080/ws`).
@@ -278,7 +279,7 @@ Then open:
 
 ---
 
-## 🛠️ Local Development & CLI Reference
+## Local Development & CLI Reference
 
 ### 1. Prerequisites
 - **Node.js**: v20+ (v24 used in Docker build) and `npm`
@@ -361,15 +362,15 @@ winecfg &
 
 ---
 
-## ☸️ Kubernetes & Multi-Tenant Deployment
+## Kubernetes & Multi-Tenant Deployment
 
-Ready-to-use hardened Kubernetes manifests (non-root `UID 1000`, `seccompProfile: RuntimeDefault`, all capabilities dropped) are provided in [`k8s/deployment.yaml`](k8s/deployment.yaml) and [`k8s/pod.yaml`](k8s/pod.yaml).
+Sample Kubernetes manifests (non-root `UID 1000`, `seccompProfile: RuntimeDefault`, all capabilities dropped) are provided in [`k8s/deployment.yaml`](k8s/deployment.yaml) and [`k8s/pod.yaml`](k8s/pod.yaml).
 
-For designing a dedicated container-per-user platform with sticky WebSocket routing, persistent home PVCs, idle reclamation, and optional KEDA warm pools, see [`docs/MULTI_TENANT_ARCHITECTURE.md`](docs/MULTI_TENANT_ARCHITECTURE.md).
+For designing a dedicated container-per-user setup with sticky WebSocket routing, persistent home PVCs, idle reclamation, and optional KEDA warm pools, see [`docs/MULTI_TENANT_ARCHITECTURE.md`](docs/MULTI_TENANT_ARCHITECTURE.md).
 
 ---
 
-## 🧪 Testing
+## Testing
 
 Run the full build and test suite (Go race detector tests, TypeScript X11 protocol unit tests, and Go bridge E2E tests):
 
@@ -398,16 +399,16 @@ npm run test:wc
 
 ---
 
-## ⚙️ Desktop Configuration (`config.json`)
+## Desktop Configuration (`config.json`)
 
-X-Svelte supports full declarative customization of its desktop environment via `config.json`, controlling the initial welcome popup, pinned dock launcher icons, right-click desktop root menus, and the categorized application drawer.
+X-Svelte supports declarative customization of its desktop UI via `config.json`, controlling the initial welcome popup, pinned dock launcher icons, right-click desktop root menus, and the categorized application drawer.
 
-### 📍 File Location
+### File Location
 - **Source / Dev**: `client/public/config.json` (served at `/config.json`)
 - **Built Output**: `client/dist/config.json` (bundled automatically on build)
 - **TypeScript Fallback**: `client/src/config/wm-config.ts`
 
-### 📝 Configuration Schema
+### Configuration Schema
 
 ```json
 {
@@ -441,7 +442,7 @@ X-Svelte supports full declarative customization of its desktop environment via 
 }
 ```
 
-### 🛠️ Configuration Options
+### Configuration Options
 
 | Section | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
@@ -454,7 +455,7 @@ X-Svelte supports full declarative customization of its desktop environment via 
 | `allApplications` | `name`, `icon` | `string` | Category section header in the "All Applications" drawer. |
 | `allApplications` | `apps` | `array` | List of application tiles (`id`, `name`, `desc`, `icon`) inside this category. |
 
-### ✏️ Customizing at Runtime (Docker)
+### Customizing at Runtime (Docker)
 
 Mount a custom `config.json` directly into the container without rebuilding:
 
@@ -466,7 +467,7 @@ docker run -p 127.0.0.1:6080:6080 -p 127.0.0.1:6010:6010 -p 127.0.0.1:6631:6631 
 
 ---
 
-## 🧩 Web Components & White-Label Embedding
+## Web Components & White-Label Embedding
 
 `npm run build` outputs a self-contained Web Components bundle at `client/dist/x-svelte-elements.js` (served at `/x-svelte-elements.js`) registering two Shadow DOM custom elements:
 
@@ -482,7 +483,7 @@ See [docs/WEB_COMPONENTS.md](docs/WEB_COMPONENTS.md) for the full attribute/even
 
 ---
 
-## 📁 Repository Structure
+## Repository Structure
 
 ```
 x-svelte/
@@ -494,16 +495,29 @@ x-svelte/
 │   │   └── icon-{192,512}.png      # PWA icons
 │   └── src/
 │       ├── config/wm-config.ts     # WM configuration loader & bundled defaults
+│       ├── lib/
+│       │   ├── ui.ts               # Shared URL, byte-formatting & attribute helpers
+│       │   └── files-api.ts        # Shared file transfer HTTP helpers
 │       ├── components/
-│       │   ├── Desktop.svelte      # Workspace chrome: dock, taskbar, files, clipboard, print & logs
+│       │   ├── Desktop.svelte      # Workspace shell: dock, taskbar, toasts & slot layout
 │       │   ├── Display.svelte      # Reusable X11 display engine (ResizeObserver, focus-scoped input)
-│       │   └── Window.svelte       # Rootless frosted-glass window frame, drag & 8-way resize
+│       │   ├── Window.svelte       # Rootless frosted-glass window frame, drag & 8-way resize
+│       │   ├── AppDrawer.svelte    # Categorized app launcher & custom command runner
+│       │   ├── FilesDrawer.svelte  # File transfer manager drawer
+│       │   ├── ClipboardDrawer.svelte # Bidirectional text/PNG clipboard drawer
+│       │   ├── LogsDrawer.svelte   # X11 protocol wire activity log drawer
+│       │   └── ContextMenu.svelte  # WindowMaker right-click desktop menu
 │       ├── elements/
 │       │   ├── XDisplay.ce.svelte  # <x-svelte-display> native Web Component
-│       │   ├── XShell.ce.svelte    # <x-svelte-shell> white-labelable Web Component
+│       │   ├── XShell.ce.svelte    # <x-svelte-shell> customizable Web Component
 │       │   └── index.ts            # Elements library entry -> dist/x-svelte-elements.js
 │       └── x11/
-│           ├── server.svelte.ts    # Core X11 state machine, WAL/checkpointing, zstd, input, clipboard
+│           ├── server.svelte.ts    # Core X11 state machine, WS transport, WAL/checkpointing & WM
+│           ├── geometry.ts         # Window-tree coordinates, hit-testing, occlusion & clipping
+│           ├── snapshot.ts         # Checkpoint snapshot export/import serialization
+│           ├── clipboard.ts        # Bidirectional clipboard & INCR selection manager
+│           ├── input-dispatch.ts   # Pointer, wheel, keyboard, IME & grab event router
+│           ├── session-store.ts    # Per-host sessionStorage persistence
 │           ├── audio.ts            # Dedicated /ws/audio PCM AudioWorklet player & X11 Bell synth
 │           ├── buffer.ts           # Endian-aware BinaryReader & BinaryWriter
 │           ├── protocol.ts         # Opcodes, event codes, 32-byte & generic event serializers
@@ -529,12 +543,12 @@ x-svelte/
 │               └── system.ts       # Screen saver, bell, access control & misc requests
 ├── server/
 │   └── go/                         # Go Multiplexing Bridge Daemon
-│       ├── main.go                 # X11 TCP/UNIX <-> WS hub, WAL/checkpoint, zstd, REST & file APIs
+│       ├── main.go                 # BridgeApp, X11 TCP/UNIX <-> WS hub, WAL/checkpoint, zstd & APIs
 │       ├── audio.go                # PulseAudio pipe-sink FIFO reader & silence-gated /ws/audio streamer
-│       ├── audio_test.go           # PulseAudio /ws/audio framing & silence-gate unit tests
+│       ├── audio_test.go           # PulseAudio /ws/audio framing & session-ownership unit tests
 │       ├── putimage.go             # Adaptive JPEG PutImage encoder & GLX SwapBuffers detector
 │       ├── ipp.go                  # Built-in RFC 8010/8011 Virtual IPP PDF printer (port 6631)
-│       └── main_test.go            # Comprehensive Go bridge test suite
+│       └── main_test.go            # Go bridge test suite
 ├── docs/
 │   ├── MULTI_TENANT_ARCHITECTURE.md # Per-user Kubernetes multi-tenancy design guide
 │   └── WEB_COMPONENTS.md           # <x-svelte-display> & <x-svelte-shell> API & theming guide
@@ -543,13 +557,13 @@ x-svelte/
 │   ├── embedded-display.html       # Headless <x-svelte-display> inside a host dashboard
 │   └── whitelabel-shell.html       # White-labeled <x-svelte-shell> with custom theme & slots
 ├── k8s/
-│   ├── deployment.yaml             # Hardened Kubernetes Deployment & Service
+│   ├── deployment.yaml             # Sample Kubernetes Deployment & Service
 │   └── pod.yaml                    # Standalone Kubernetes Pod manifest
 ├── scripts/
 │   ├── app-harness.sh              # CLI test harness for launching X11/Wine suites
 │   └── tk_demo.tcl                 # Interactive Tcl/Tk 8.6 studio demo
 ├── test/                           # Protocol unit tests, GLX, Playwright E2E & Web Components tests
-├── Dockerfile                      # Production multi-stage image (Wine 11, ONLYOFFICE, PulseAudio, CUPS/GS, Go, Svelte)
+├── Dockerfile                      # Multi-stage container image (Wine 11, ONLYOFFICE, PulseAudio, CUPS/GS, Go, Svelte)
 ├── Dockerfile.go                   # Alternative multiarch 32/64-bit Wine image
 ├── docker-compose.yml              # Local Docker Compose setup (ports 6080, 6010, 6631)
 ├── entrypoint.sh                   # Container entrypoint (X11 socket, PulseAudio, Wine prefix & My Documents link)
@@ -559,6 +573,6 @@ x-svelte/
 
 ---
 
-## 📜 License
+## License
 
 GNU Affero General Public License v3.0 (AGPL-3.0). See [LICENSE](LICENSE) for details.
