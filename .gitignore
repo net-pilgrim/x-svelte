@@ -1,4 +1,6 @@
 node_modules/
 dist/
 server/go/x11-bridge
+server/glshim/*.so
+server/glshim/*.so.*
 *.log

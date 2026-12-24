@@ -1,4 +1,4 @@
-name: Build and Push Container Image
+name: Build and Push Container Images
 
 on:
   push:
@@ -21,7 +21,7 @@ env:
 
 jobs:
   test:
-    name: Run Unit & Protocol Tests
+    name: Run Unit, Protocol & Shim Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -42,24 +42,29 @@ jobs:
           go-version: '1.23'
           cache-dependency-path: server/go/go.sum
 
-      - name: Install Frontend Dependencies & Build UI
+      - name: Install Frontend Dependencies, Typecheck & Build UI
         run: |
           cd client
           npm ci
+          npm run check
           npm run build
 
-      - name: Build Go Server Bridge
+      - name: Test & Build Go Server Bridge
         run: |
           cd server/go
+          go test -race ./...
           go build -o x11-bridge .
 
-      - name: Run Protocol & Unit Tests
+      - name: Build C EGL/GLES3 Shim
+        run: make build-glshim
+
+      - name: Run Protocol & E2E Tests
         run: |
           cd client && npx tsx ../test/protocol.test.ts
           cd .. && node test/e2e.test.mjs
 
   build-and-push:
-    name: Build & Push Docker Image
+    name: Build & Push Layered Container Images
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -70,38 +75,154 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata (tags & labels)
-        id: meta
+      # Sequential single-job build shares warm local BuildKit cache across all 4 layers:
+      #   1. base       (Lightweight Linux + X11 + Audio + IPP + X-Svelte)
+      #   2. egl        (base + EGL/GLES3 -> Browser WebGL2 shim)
+      #   3. wine       (egl  + 64-bit Wine 11)
+      #   4. onlyoffice (wine + ONLYOFFICE Desktop Editors; also tagged latest)
+
+      - name: Metadata — Layer 1 (base)
+        id: meta-base
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=base,enable={{is_default_branch}}
+            type=ref,event=branch,prefix=base-
+            type=ref,event=pr,prefix=base-
+            type=semver,pattern=base-{{version}}
+            type=semver,pattern=base-{{major}}.{{minor}}
+            type=sha,prefix=base-sha-,format=short
+          labels: |
+            org.opencontainers.image.title=X-Svelte (base)
+            org.opencontainers.image.description=In-Browser X11 Display Server — lightweight Linux + X11 layer
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build & Push Layer 1 (base)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: base
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta-base.outputs.tags }}
+          labels: ${{ steps.meta-base.outputs.labels }}
+          cache-from: |
+            type=gha,scope=${{ github.ref_name }}
+            type=gha,scope=master
+            type=gha,scope=main
+            type=gha
+          cache-to: type=gha,mode=max,scope=${{ github.ref_name }}
+
+      - name: Metadata — Layer 2 (egl)
+        id: meta-egl
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=egl,enable={{is_default_branch}}
+            type=ref,event=branch,prefix=egl-
+            type=ref,event=pr,prefix=egl-
+            type=semver,pattern=egl-{{version}}
+            type=semver,pattern=egl-{{major}}.{{minor}}
+            type=sha,prefix=egl-sha-,format=short
+          labels: |
+            org.opencontainers.image.title=X-Svelte (egl)
+            org.opencontainers.image.description=In-Browser X11 Display Server with EGL/GLES3 WebGL2 GPU Offload
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build & Push Layer 2 (egl)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: egl
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta-egl.outputs.tags }}
+          labels: ${{ steps.meta-egl.outputs.labels }}
+          cache-from: |
+            type=gha,scope=${{ github.ref_name }}
+            type=gha,scope=master
+            type=gha,scope=main
+            type=gha
+          cache-to: type=gha,mode=max,scope=${{ github.ref_name }}
+
+      - name: Metadata — Layer 3 (wine)
+        id: meta-wine
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=wine,enable={{is_default_branch}}
+            type=ref,event=branch,prefix=wine-
+            type=ref,event=pr,prefix=wine-
+            type=semver,pattern=wine-{{version}}
+            type=semver,pattern=wine-{{major}}.{{minor}}
+            type=sha,prefix=wine-sha-,format=short
+          labels: |
+            org.opencontainers.image.title=X-Svelte (wine)
+            org.opencontainers.image.description=In-Browser X11 Display Server with EGL/GLES3 WebGL2 Offload & Wine 11
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Build & Push Layer 3 (wine)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: wine
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta-wine.outputs.tags }}
+          labels: ${{ steps.meta-wine.outputs.labels }}
+          cache-from: |
+            type=gha,scope=${{ github.ref_name }}
+            type=gha,scope=master
+            type=gha,scope=main
+            type=gha
+          cache-to: type=gha,mode=max,scope=${{ github.ref_name }}
+
+      - name: Metadata — Layer 4 (onlyoffice / latest)
+        id: meta-onlyoffice
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=onlyoffice,enable={{is_default_branch}}
             type=ref,event=branch
+            type=ref,event=branch,prefix=onlyoffice-
             type=ref,event=pr
+            type=ref,event=pr,prefix=onlyoffice-
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern=onlyoffice-{{version}}
+            type=semver,pattern=onlyoffice-{{major}}.{{minor}}
             type=sha,prefix=sha-,format=short
+            type=sha,prefix=onlyoffice-sha-,format=short
           labels: |
             org.opencontainers.image.title=X-Svelte
-            org.opencontainers.image.description=In-Browser X11 Display Server via WebSocket with Wine & X11 Apps
+            org.opencontainers.image.description=In-Browser X11 Display Server with EGL/GLES3 WebGL2 Offload, Wine 11 & ONLYOFFICE
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
-      - name: Build and Push Docker Image
+      - name: Build & Push Layer 4 (onlyoffice / latest)
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
+          target: onlyoffice
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.meta-onlyoffice.outputs.tags }}
+          labels: ${{ steps.meta-onlyoffice.outputs.labels }}
           cache-from: |
             type=gha,scope=${{ github.ref_name }}
             type=gha,scope=master
@@ -111,12 +232,28 @@ jobs:
 
       - name: Generate Image Digest & Summary
         if: github.event_name != 'pull_request'
+        env:
+          TAGS_BASE: ${{ steps.meta-base.outputs.tags }}
+          TAGS_EGL: ${{ steps.meta-egl.outputs.tags }}
+          TAGS_WINE: ${{ steps.meta-wine.outputs.tags }}
+          TAGS_ONLYOFFICE: ${{ steps.meta-onlyoffice.outputs.tags }}
         run: |
-          echo "### 🚀 Container Image Published Successfully" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Registry**: \`${{ env.REGISTRY }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Image**: \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- **Tags**:" >> $GITHUB_STEP_SUMMARY
-          echo "${{ steps.meta.outputs.tags }}" | while read -r tag; do
-            [ -n "$tag" ] && echo "  - \`$tag\`" >> $GITHUB_STEP_SUMMARY
-          done
+          {
+            echo "### Layered Container Images Published"
+            echo ""
+            echo "- **Registry**: \`${REGISTRY}\`"
+            echo "- **Image**: \`${REGISTRY}/${IMAGE_NAME}\`"
+            for layer in base egl wine onlyoffice; do
+              echo ""
+              echo "#### Layer: \`${layer}\`"
+              case "${layer}" in
+                base)       tags="${TAGS_BASE}" ;;
+                egl)        tags="${TAGS_EGL}" ;;
+                wine)       tags="${TAGS_WINE}" ;;
+                onlyoffice) tags="${TAGS_ONLYOFFICE}" ;;
+              esac
+              printf '%s\n' "${tags}" | while IFS= read -r tag; do
+                [ -n "${tag}" ] && echo "- \`${tag}\`"
+              done
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"

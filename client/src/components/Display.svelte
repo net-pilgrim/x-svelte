@@ -2,6 +2,7 @@
   import { onMount, untrack, type Snippet } from 'svelte';
   import { X11Server, type StoredHostSession } from '../x11/server.svelte';
   import { X11AudioClient, deriveAudioWsUrl } from '../x11/audio';
+  import { RemoteGLClient, deriveGlWsUrl } from '../x11/gl_remote';
   import type { X11Window } from '../x11/types';
   import { resolveApiUrl, formatBytes } from '../lib/ui';
 import Window from './Window.svelte';
@@ -71,6 +72,7 @@ import Window from './Window.svelte';
   const ownsServer = !initialServer;
   const server = initialServer ?? new X11Server();
   const audioClient = new X11AudioClient();
+  const glClient = new RemoteGLClient((winId) => server.windows.get(winId));
   let audioMuted = $state(false);
   let audioUnlocked = $state(false);
   let audioConnected = $state(false);
@@ -184,6 +186,7 @@ import Window from './Window.svelte';
   export function disconnect() {
     connectGeneration++;
     audioClient.disconnect();
+    glClient.disconnect();
     server.disconnect();
   }
 
@@ -263,6 +266,7 @@ import Window from './Window.svelte';
       server.flushSession();
     }
     audioClient.disconnect();
+    glClient.disconnect();
     server.disconnect();
     server.resetState();
     syncMetrics();
@@ -276,6 +280,14 @@ import Window from './Window.svelte';
       audioClient.connect(deriveAudioWsUrl(server.getResolvedWsUrl()), server.getSessionId());
     } else {
       audioClient.disconnect();
+    }
+  });
+
+  $effect(() => {
+    if (server.connected) {
+      glClient.connect(deriveGlWsUrl(server.getResolvedWsUrl()), server.getSessionId());
+    } else {
+      glClient.disconnect();
     }
   });
 
@@ -374,6 +386,7 @@ import Window from './Window.svelte';
       window.removeEventListener('paste', handlePaste);
       server.onBell = undefined;
       audioClient.destroy();
+      glClient.disconnect();
       if (ownsServer) {
         server.destroy();
       }

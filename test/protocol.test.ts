@@ -32,6 +32,17 @@ import {
   RENDER_OPCODES,
 } from '../client/src/x11/protocol.ts';
 import { exportRenderState, importRenderState } from '../client/src/x11/handlers/render.ts';
+import { unpackPixelsToRGBA } from '../client/src/x11/webgl_glx.ts';
+import {
+  deriveGlWsUrl,
+  RemoteGLManager,
+  GL_MSG_OPEN,
+  GL_MSG_CLOSE,
+  GL_MSG_CMD,
+  GL_MSG_REPLY,
+  GL_MSG_SWAP_ACK,
+  XSGL_OP,
+} from '../client/src/x11/gl_remote.ts';
 import { AtomTable } from '../client/src/x11/atoms.ts';
 import { BinaryReader, BinaryWriter } from '../client/src/x11/buffer.ts';
 import { domEventToKeycode, resolveDomKeyEvent, resolveUnicodeChar, setKeyboardLayout, getKeyboardLayout, KEYCODE_MAP, KEYSYMS, MODIFIER_KEYCODES } from '../client/src/x11/keysyms.ts';
@@ -2864,6 +2875,446 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
   clearStoredHostSession(undefined, fakeStorage);
   assert.strictEqual(listStoredHostSessions(fakeStorage).length, 0);
   console.log('✔ HostSessionStore & session-store helpers verified');
+}
+
+// OpenGL 1.4 Indirect GLX + WebGL2 Renderer & Single Opcodes
+{
+  // 1. Pixel unpacker: RGB with alignment=4 row padding, BGRA, LUMINANCE, 5_6_5
+  {
+    // 2x2 RGB8 with alignment=4 -> each row is 6 bytes + 2 bytes pad = 8 bytes
+    const rgb = new Uint8Array([
+      10, 20, 30, 40, 50, 60, 0, 0,
+      70, 80, 90, 100, 110, 120, 0, 0,
+    ]);
+    const rgba = unpackPixelsToRGBA(rgb, 2, 2, 0x1907, 0x1401, 0, 0, 0, 4, true);
+    assert.deepStrictEqual(Array.from(rgba), [
+      10, 20, 30, 255, 40, 50, 60, 255,
+      70, 80, 90, 255, 100, 110, 120, 255,
+    ], 'RGB unpack must respect alignment=4 row padding');
+
+    // BGRA -> RGBA channel swap
+    const bgra = new Uint8Array([30, 20, 10, 128]);
+    assert.deepStrictEqual(
+      Array.from(unpackPixelsToRGBA(bgra, 1, 1, 0x80e1, 0x1401, 0, 0, 0, 1, true)),
+      [10, 20, 30, 128],
+      'BGRA unpack must swap R and B',
+    );
+
+    // LUMINANCE -> (L, L, L, 255)
+    assert.deepStrictEqual(
+      Array.from(unpackPixelsToRGBA(new Uint8Array([99]), 1, 1, 0x1909, 0x1401, 0, 0, 0, 1, true)),
+      [99, 99, 99, 255],
+      'LUMINANCE unpack must replicate to RGB',
+    );
+
+    // UNSIGNED_SHORT_5_6_5 pure red (0xF800)
+    const p565 = new Uint8Array([0x00, 0xf8]);
+    assert.deepStrictEqual(
+      Array.from(unpackPixelsToRGBA(p565, 1, 1, 0x1907, 0x8363, 0, 0, 0, 2, true)),
+      [255, 0, 0, 255],
+      '5_6_5 unpack must decode red channel',
+    );
+  }
+
+  // 2. End-to-end GLX 1.4 wire protocol & render opcodes
+  const registry = createDefaultOpcodeRegistry();
+  const glx = registry.get(OPCODES.GLX)!;
+  const sent: Uint8Array[] = [];
+  const mockSrv: any = {
+    windows: new Map([[0x5001, { width: 640, height: 480 }]]),
+    pixmaps: new Map(),
+    addLog: () => {},
+    sendToClient: (_id: number, data: Uint8Array) => sent.push(data),
+  };
+  const client: any = { id: 1, sequenceNumber: 1 };
+  let seq = 1;
+  const sendGlx = (minor: number, body: Uint8Array) => {
+    sent.length = 0;
+    glx.execute(mockSrv, {
+      client,
+      opcode: OPCODES.GLX,
+      dataByte: minor,
+      reader: new BinaryReader(body, 0, true),
+      seq: seq++,
+      payload: body,
+      isLE: true,
+    });
+  };
+  const f32Bytes = (...vals: number[]) => {
+    const b = new ArrayBuffer(vals.length * 4);
+    const dv = new DataView(b);
+    vals.forEach((v, i) => dv.setFloat32(i * 4, v, true));
+    return new Uint8Array(b);
+  };
+  const f64Bytes = (...vals: number[]) => {
+    const b = new ArrayBuffer(vals.length * 8);
+    const dv = new DataView(b);
+    vals.forEach((v, i) => dv.setFloat64(i * 8, v, true));
+    return new Uint8Array(b);
+  };
+  const rop = (op: number, args: Uint8Array) => {
+    const w = new BinaryWriter(4 + args.length, true);
+    w.writeCard16(4 + args.length);
+    w.writeCard16(op);
+    w.writeBytes(args);
+    return w.toUint8Array();
+  };
+
+  // CreateContext (indirect) + MakeCurrent
+  {
+    const w = new BinaryWriter(20, true);
+    w.writeCard32(0xa001); w.writeCard32(0x20); w.writeCard32(0); w.writeCard32(0); w.writeCard8(0);
+    sendGlx(GLX_OPCODES.CreateContext, w.toUint8Array());
+  }
+  let tag = 0;
+  {
+    const w = new BinaryWriter(12, true);
+    w.writeCard32(0x5001); w.writeCard32(0xa001); w.writeCard32(0);
+    sendGlx(GLX_OPCODES.MakeCurrent, w.toUint8Array());
+    tag = new DataView(sent[0].buffer).getUint32(8, true);
+    assert.ok(tag > 0, 'MakeCurrent must allocate a context tag');
+  }
+
+  // CreatePbuffer + GetDrawableAttributes
+  {
+    const w = new BinaryWriter(32, true);
+    w.writeCard32(0); w.writeCard32(1); w.writeCard32(0x6001); w.writeCard32(2);
+    w.writeCard32(0x8041); w.writeCard32(256); // GLX_PBUFFER_WIDTH
+    w.writeCard32(0x8040); w.writeCard32(128); // GLX_PBUFFER_HEIGHT
+    sendGlx(GLX_OPCODES.CreatePbuffer, w.toUint8Array());
+
+    const wAttr = new BinaryWriter(4, true);
+    wAttr.writeCard32(0x6001);
+    sendGlx(GLX_OPCODES.GetDrawableAttributes, wAttr.toUint8Array());
+    const dv = new DataView(sent[0].buffer);
+    assert.strictEqual(dv.getUint32(36, true), 256, 'Pbuffer GLX_WIDTH must match');
+    assert.strictEqual(dv.getUint32(44, true), 128, 'Pbuffer GLX_HEIGHT must match');
+  }
+
+  // GenTextures (always_array) + IsTexture + DeleteTextures
+  {
+    const w = new BinaryWriter(8, true);
+    w.writeCard32(tag); w.writeInt32(2);
+    sendGlx(145, w.toUint8Array());
+    const dv = new DataView(sent[0].buffer);
+    assert.strictEqual(dv.getUint32(4, true), 2, 'GenTextures(2) extraWords must be 2');
+    const t1 = dv.getUint32(32, true);
+    const t2 = dv.getUint32(36, true);
+    assert.ok(t1 > 0 && t2 > t1, 'GenTextures must return distinct non-zero IDs');
+
+    const wIs = new BinaryWriter(8, true);
+    wIs.writeCard32(tag); wIs.writeCard32(t1);
+    sendGlx(146, wIs.toUint8Array());
+    assert.strictEqual(new DataView(sent[0].buffer).getUint32(8, true), 1, 'IsTexture must be 1');
+
+    const wDel = new BinaryWriter(12, true);
+    wDel.writeCard32(tag); wDel.writeInt32(1); wDel.writeCard32(t1);
+    sendGlx(144, wDel.toUint8Array());
+
+    sendGlx(146, wIs.toUint8Array());
+    assert.strictEqual(new DataView(sent[0].buffer).getUint32(8, true), 0, 'Deleted texture must not be valid');
+  }
+
+  // Render stream verifying fixed opcodes: DepthFunc(164), DepthMask(135), ColorMask(134),
+  // BlendFunc(160), CullFace(79), FrontFace(84), PointSize(100), ClearDepth(132),
+  // Viewport(191), LoadMatrixf(177), Enable(139), PushAttrib(142)/PopAttrib(141)
+  {
+    const u32 = (...vals: number[]) => {
+      const w = new BinaryWriter(vals.length * 4, true);
+      vals.forEach((v) => w.writeCard32(v));
+      return w.toUint8Array();
+    };
+    const renderW = new BinaryWriter(512, true);
+    renderW.writeCard32(tag);
+    renderW.writeBytes(rop(191, u32(10, 20, 320, 240)));          // Viewport
+    renderW.writeBytes(rop(164, u32(0x0203)));                    // DepthFunc = GL_LEQUAL
+    renderW.writeBytes(rop(135, new Uint8Array([0, 0, 0, 0])));   // DepthMask = false
+    renderW.writeBytes(rop(134, new Uint8Array([1, 0, 1, 0])));   // ColorMask = (T,F,T,F)
+    renderW.writeBytes(rop(160, u32(0x0302, 0x0303)));            // BlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
+    renderW.writeBytes(rop(79, u32(0x0404)));                     // CullFace = GL_FRONT
+    renderW.writeBytes(rop(84, u32(0x0900)));                     // FrontFace = GL_CW
+    renderW.writeBytes(rop(100, f32Bytes(4.5)));                  // PointSize = 4.5
+    renderW.writeBytes(rop(132, f64Bytes(0.5)));                  // ClearDepth = 0.5
+    renderW.writeBytes(rop(139, u32(0x0de1)));                    // Enable(GL_TEXTURE_2D)
+    renderW.writeBytes(rop(139, u32(0x4001)));                    // Enable(GL_LIGHT1)
+    renderW.writeBytes(rop(177, f32Bytes(                         // LoadMatrixf
+      2, 0, 0, 0,  0, 2, 0, 0,  0, 0, 2, 0,  5, 6, 7, 1,
+    )));
+    // PushAttrib(ENABLE_BIT) -> Disable(GL_TEXTURE_2D) -> PopAttrib restores GL_TEXTURE_2D
+    renderW.writeBytes(rop(142, u32(0x00002000)));
+    renderW.writeBytes(rop(138, u32(0x0de1)));
+    renderW.writeBytes(rop(141, new Uint8Array(0)));
+    sendGlx(GLX_OPCODES.Render, renderW.toUint8Array());
+
+    // GetIntegerv(GL_VIEWPORT) -> 4 ints trailing
+    const qInt = (pname: number) => {
+      const w = new BinaryWriter(8, true);
+      w.writeCard32(tag); w.writeCard32(pname);
+      sendGlx(117, w.toUint8Array());
+      const dv = new DataView(sent[0].buffer);
+      const n = dv.getUint32(12, true);
+      if (n <= 1) return [dv.getInt32(16, true)];
+      return Array.from({ length: n }, (_, i) => dv.getInt32(32 + i * 4, true));
+    };
+    assert.deepStrictEqual(qInt(0x0ba2), [10, 20, 320, 240], 'GL_VIEWPORT must match');
+    assert.deepStrictEqual(qInt(0x0b74), [0x0203], 'GL_DEPTH_FUNC (opcode 164) must match');
+    assert.deepStrictEqual(qInt(0x0be1), [0x0302], 'GL_BLEND_SRC (opcode 160) must match');
+    assert.deepStrictEqual(qInt(0x0b45), [0x0404], 'GL_CULL_FACE_MODE (opcode 79) must match');
+    assert.deepStrictEqual(qInt(0x0b46), [0x0900], 'GL_FRONT_FACE (opcode 84) must match');
+
+    // GetBooleanv(GL_DEPTH_WRITEMASK) inline & GL_COLOR_WRITEMASK trailing
+    const wBool1 = new BinaryWriter(8, true);
+    wBool1.writeCard32(tag); wBool1.writeCard32(0x0b72);
+    sendGlx(112, wBool1.toUint8Array());
+    assert.strictEqual(sent[0][16], 0, 'GL_DEPTH_WRITEMASK (opcode 135) must be false');
+
+    const wBool4 = new BinaryWriter(8, true);
+    wBool4.writeCard32(tag); wBool4.writeCard32(0x0c23);
+    sendGlx(112, wBool4.toUint8Array());
+    assert.deepStrictEqual(Array.from(sent[0].subarray(32, 36)), [1, 0, 1, 0], 'GL_COLOR_WRITEMASK (opcode 134) must match');
+
+    // GetFloatv(GL_POINT_SIZE) inline & GL_MODELVIEW_MATRIX trailing
+    const wF1 = new BinaryWriter(8, true);
+    wF1.writeCard32(tag); wF1.writeCard32(0x0b11);
+    sendGlx(116, wF1.toUint8Array());
+    assert.strictEqual(new DataView(sent[0].buffer).getFloat32(16, true), 4.5, 'GL_POINT_SIZE (opcode 100) must be 4.5');
+
+    const wF16 = new BinaryWriter(8, true);
+    wF16.writeCard32(tag); wF16.writeCard32(0x0ba6);
+    sendGlx(116, wF16.toUint8Array());
+    const mvDv = new DataView(sent[0].buffer);
+    assert.strictEqual(mvDv.getUint32(12, true), 16, 'GL_MODELVIEW_MATRIX must return 16 floats');
+    assert.strictEqual(mvDv.getFloat32(32 + 12 * 4, true), 5, 'LoadMatrixf (opcode 177) translation X must be 5');
+
+    // GetDoublev(GL_DEPTH_CLEAR_VALUE) inline
+    const wD1 = new BinaryWriter(8, true);
+    wD1.writeCard32(tag); wD1.writeCard32(0x0b73);
+    sendGlx(114, wD1.toUint8Array());
+    assert.strictEqual(new DataView(sent[0].buffer).getFloat64(16, true), 0.5, 'ClearDepth (opcode 132) must be 0.5');
+
+    // IsEnabled after PushAttrib/PopAttrib + GL_LIGHT1
+    const qEn = (cap: number) => {
+      const w = new BinaryWriter(8, true);
+      w.writeCard32(tag); w.writeCard32(cap);
+      sendGlx(136, w.toUint8Array());
+      return new DataView(sent[0].buffer).getUint32(8, true);
+    };
+    assert.strictEqual(qEn(0x0de1), 1, 'PopAttrib must restore GL_TEXTURE_2D enabled');
+    assert.strictEqual(qEn(0x4001), 1, 'GL_LIGHT1 must be enabled');
+
+    // PixelStorei(GL_UNPACK_ALIGNMENT, 1)
+    const wPs = new BinaryWriter(12, true);
+    wPs.writeCard32(tag); wPs.writeCard32(0x0cf5); wPs.writeInt32(1);
+    sendGlx(110, wPs.toUint8Array());
+    assert.deepStrictEqual(qInt(0x0cf5), [1], 'GL_UNPACK_ALIGNMENT must update via PixelStorei');
+  }
+
+  // RenderLarge 8-byte header across 2 chunks (BindTexture=4117 + TexImage2D=110)
+  {
+    const texPayload = new BinaryWriter(68, true);
+    texPayload.writeCard32(68);  // CARD32 cmdLen
+    texPayload.writeCard32(110); // CARD32 X_GLrop_TexImage2D
+    // __GLX_PIXEL_HDR (20 bytes)
+    texPayload.writeCard32(0); texPayload.writeCard32(0); texPayload.writeCard32(0); texPayload.writeCard32(0); texPayload.writeCard32(1);
+    // __GLX_TEXIMAGE_HDR (32 bytes): target=2D, level=0, internal=RGBA, 1x1, border=0, format=RGBA, type=UBYTE
+    texPayload.writeCard32(0x0de1); texPayload.writeCard32(0); texPayload.writeCard32(0x1908);
+    texPayload.writeCard32(1); texPayload.writeCard32(1); texPayload.writeCard32(0);
+    texPayload.writeCard32(0x1908); texPayload.writeCard32(0x1401);
+    // 1 RGBA pixel (4 bytes)
+    texPayload.writeBytes(new Uint8Array([255, 128, 64, 255]));
+    const full = texPayload.toUint8Array();
+
+    // Send split into 2 RenderLarge packets
+    for (const [reqNum, slice] of [[1, full.subarray(0, 32)], [2, full.subarray(32)]] as const) {
+      const w = new BinaryWriter(12 + slice.length, true);
+      w.writeCard32(tag);
+      w.writeCard16(reqNum);
+      w.writeCard16(2);
+      w.writeCard32(slice.length);
+      w.writeBytes(slice);
+      sendGlx(GLX_OPCODES.RenderLarge, w.toUint8Array());
+    }
+  }
+
+  // Display list GenLists + IsList + GL_COMPILE with ShadeModel + Vertex2fv(66) + DeleteLists
+  {
+    const wGen = new BinaryWriter(8, true);
+    wGen.writeCard32(tag); wGen.writeInt32(1);
+    sendGlx(104, wGen.toUint8Array());
+    const listId = new DataView(sent[0].buffer).getUint32(8, true);
+    assert.ok(listId >= 1, 'GenLists must allocate list ID');
+
+    const wIs = new BinaryWriter(8, true);
+    wIs.writeCard32(tag); wIs.writeCard32(listId);
+    sendGlx(141, wIs.toUint8Array());
+    assert.strictEqual(new DataView(sent[0].buffer).getUint32(8, true), 1, 'IsList must report 1');
+
+    const wNew = new BinaryWriter(12, true);
+    wNew.writeCard32(tag); wNew.writeCard32(listId); wNew.writeCard32(0x1300); // GL_COMPILE
+    sendGlx(101, wNew.toUint8Array());
+
+    const rList = new BinaryWriter(128, true);
+    rList.writeCard32(tag);
+    rList.writeBytes(rop(104, new Uint8Array([0x00, 0x1d, 0x00, 0x00]))); // ShadeModel(GL_FLAT)
+    rList.writeBytes(rop(4, new Uint8Array([4, 0, 0, 0])));               // Begin(GL_TRIANGLES)
+    rList.writeBytes(rop(66, f32Bytes(0, 0)));                            // Vertex2fv (opcode 66)
+    rList.writeBytes(rop(66, f32Bytes(1, 0)));
+    rList.writeBytes(rop(66, f32Bytes(0, 1)));
+    rList.writeBytes(rop(23, new Uint8Array(0)));                         // End
+    sendGlx(GLX_OPCODES.Render, rList.toUint8Array());
+
+    const wEnd = new BinaryWriter(4, true);
+    wEnd.writeCard32(tag);
+    sendGlx(102, wEnd.toUint8Array());
+
+    // GL_COMPILE must NOT leak GL_FLAT into immediate state
+    const wShade = new BinaryWriter(8, true);
+    wShade.writeCard32(tag); wShade.writeCard32(0x0b54); // GL_SHADE_MODEL
+    sendGlx(117, wShade.toUint8Array());
+    assert.strictEqual(new DataView(sent[0].buffer).getInt32(16, true), 0x1d01, 'GL_COMPILE must preserve immediate GL_SMOOTH');
+  }
+
+  // GetString(GL_EXTENSIONS) must advertise real supported OpenGL 1.4 extensions
+  {
+    const wExt = new BinaryWriter(8, true);
+    wExt.writeCard32(tag); wExt.writeCard32(0x1f03);
+    sendGlx(129, wExt.toUint8Array());
+    const extStr = new TextDecoder().decode(sent[0].subarray(32)).replace(/\0+$/, '');
+    assert.ok(extStr.includes('GL_EXT_bgra') && extStr.includes('GL_ARB_multitexture'), `Unexpected GL_EXTENSIONS: "${extStr}"`);
+  }
+
+  console.log('✔ OpenGL 1.4 Indirect GLX protocol & WebGL2 state verified');
+}
+
+// Remote EGL/GLES3 -> Browser WebGL2 (/ws/gl) protocol & executor
+{
+  assert.strictEqual(deriveGlWsUrl('ws://localhost:6080/ws?compress=zstd'), 'ws://localhost:6080/ws/gl');
+  assert.strictEqual(deriveGlWsUrl('wss://app.example.com/x11/ws'), 'wss://app.example.com/x11/ws/gl');
+
+  const calls: string[] = [];
+  const replies: Uint8Array[] = [];
+  const mockGl: any = {
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    createShader: (t: number) => ({ kind: 'shader', t }),
+    shaderSource: (_s: any, src: string) => calls.push(`shaderSource:${src.length}`),
+    compileShader: () => calls.push('compileShader'),
+    createProgram: () => ({ kind: 'program' }),
+    attachShader: () => calls.push('attachShader'),
+    linkProgram: () => calls.push('linkProgram'),
+    useProgram: () => calls.push('useProgram'),
+    getUniformLocation: (_p: any, name: string) => ({ kind: 'uloc', name }),
+    uniform4fv: (_loc: any, arr: Float32Array) => calls.push(`uniform4fv:${arr[0]}`),
+    createBuffer: () => ({ kind: 'buffer' }),
+    bindBuffer: (_t: number, b: any) => calls.push(`bindBuffer:${b ? 'obj' : 'null'}`),
+    bufferData: (_t: number, data: Uint8Array) => calls.push(`bufferData:${data.byteLength}`),
+    drawArrays: (m: number, f: number, c: number) => calls.push(`drawArrays:${m},${f},${c}`),
+    getError: () => 0,
+    finish: () => calls.push('finish'),
+    deleteBuffer: () => calls.push('deleteBuffer'),
+    deleteShader: () => calls.push('deleteShader'),
+    deleteProgram: () => calls.push('deleteProgram'),
+  };
+
+  const mgr = new RemoteGLManager(() => undefined, (rep) => replies.push(rep), mockGl);
+  const frame = (msgType: number, connId: number, payload: Uint8Array) => {
+    const out = new Uint8Array(5 + payload.byteLength);
+    out[0] = msgType;
+    new DataView(out.buffer).setUint32(1, connId, true);
+    out.set(payload, 5);
+    return out;
+  };
+  const cmd = (op: number, args: Uint8Array) => {
+    const out = new Uint8Array(6 + args.byteLength);
+    const dv = new DataView(out.buffer);
+    dv.setUint16(0, op, true);
+    dv.setUint32(2, args.byteLength, true);
+    out.set(args, 6);
+    return out;
+  };
+  const u32a = (...vals: number[]) => {
+    const b = new Uint8Array(vals.length * 4);
+    const dv = new DataView(b.buffer);
+    vals.forEach((v, i) => dv.setUint32(i * 4, v >>> 0, true));
+    return b;
+  };
+
+  // OPEN
+  mgr.handleFrame(frame(GL_MSG_OPEN, 7, new Uint8Array(0)));
+  assert.strictEqual(mgr.sessionCount, 1);
+
+  // Batch: CreateShader + ShaderSource + Compile + CreateProgram + Attach + Link + Use + GetUniformLocation
+  const srcBytes = new TextEncoder().encode('#version 300 es\nvoid main(){}');
+  const srcArg = new Uint8Array(8 + srcBytes.length);
+  new DataView(srcArg.buffer).setUint32(0, 1, true);
+  new DataView(srcArg.buffer).setUint32(4, srcBytes.length, true);
+  srcArg.set(srcBytes, 8);
+
+  const uName = new TextEncoder().encode('uColor');
+  const uLocArg = new Uint8Array(12 + uName.length);
+  new DataView(uLocArg.buffer).setUint32(0, 55, true); // reqId=55
+  new DataView(uLocArg.buffer).setUint32(4, 2, true);  // progId=2
+  new DataView(uLocArg.buffer).setUint32(8, uName.length, true);
+  uLocArg.set(uName, 12);
+
+  const chunks = [
+    cmd(XSGL_OP.CREATE_SHADER, u32a(1, 0x8b31)),
+    cmd(XSGL_OP.SHADER_SOURCE, srcArg),
+    cmd(XSGL_OP.COMPILE_SHADER, u32a(1)),
+    cmd(XSGL_OP.CREATE_PROGRAM, u32a(2)),
+    cmd(XSGL_OP.ATTACH_SHADER, u32a(2, 1)),
+    cmd(XSGL_OP.LINK_PROGRAM, u32a(2)),
+    cmd(XSGL_OP.USE_PROGRAM, u32a(2)),
+    cmd(XSGL_OP.GET_UNIFORM_LOC, uLocArg),
+  ];
+  const total = chunks.reduce((s, c) => s + c.length, 0);
+  const batch = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { batch.set(c, off); off += c.length; }
+
+  mgr.handleFrame(frame(GL_MSG_CMD, 7, batch));
+  assert.strictEqual(replies.length, 1, 'GET_UNIFORM_LOC must send a reply');
+  const rdv = new DataView(replies[0].buffer);
+  assert.strictEqual(replies[0][0], GL_MSG_REPLY);
+  assert.strictEqual(rdv.getUint32(1, true), 7, 'Reply connId must match');
+  assert.strictEqual(rdv.getUint32(5, true), 55, 'Reply reqId must match');
+  assert.strictEqual(rdv.getUint32(9, true), 0, 'Reply status must be 0');
+  const locId = rdv.getInt32(13, true);
+  assert.ok(locId > 0, 'Uniform location ID must be positive');
+
+  // Batch 2: Uniform4fv + BindBuffer + BufferData + DrawArrays
+  const u4 = new Uint8Array(8 + 16);
+  const u4dv = new DataView(u4.buffer);
+  u4dv.setInt32(0, locId, true);
+  u4dv.setInt32(4, 1, true);
+  u4dv.setFloat32(8, 0.5, true);
+  const bdata = new Uint8Array(13 + 12);
+  const bdv = new DataView(bdata.buffer);
+  bdv.setUint32(0, 0x8892, true); bdv.setUint32(4, 12, true); bdv.setUint32(8, 0x88e4, true); bdata[12] = 1;
+  const chunks2 = [
+    cmd(XSGL_OP.UNIFORM_4FV, u4),
+    cmd(XSGL_OP.BIND_BUFFER, u32a(0x8892, 10)),
+    cmd(XSGL_OP.BUFFER_DATA, bdata),
+    cmd(XSGL_OP.DRAW_ARRAYS, u32a(4, 0, 3)),
+    cmd(XSGL_OP.SWAP_BUFFERS, u32a(1, 0, 0)),
+  ];
+  const batch2 = new Uint8Array(chunks2.reduce((s, c) => s + c.length, 0));
+  off = 0;
+  for (const c of chunks2) { batch2.set(c, off); off += c.length; }
+  mgr.handleFrame(frame(GL_MSG_CMD, 7, batch2));
+  assert.ok(calls.includes('uniform4fv:0.5'), 'uniform4fv must execute on WebGL2');
+  assert.ok(calls.includes('bufferData:12'), 'bufferData must upload 12 bytes');
+  assert.ok(calls.includes('drawArrays:4,0,3'), 'drawArrays must execute');
+  assert.strictEqual(replies.length, 2, 'SWAP_BUFFERS must send GL_MSG_SWAP_ACK');
+  assert.strictEqual(replies[1][0], GL_MSG_SWAP_ACK, 'Second reply must be GL_MSG_SWAP_ACK');
+
+  // CLOSE must clean up all GPU objects
+  mgr.handleFrame(frame(GL_MSG_CLOSE, 7, new Uint8Array(0)));
+  assert.strictEqual(mgr.sessionCount, 0);
+  assert.ok(calls.includes('deleteBuffer') && calls.includes('deleteShader') && calls.includes('deleteProgram'),
+    'GL_MSG_CLOSE must free GPU resources');
+
+  console.log('✔ Remote EGL/GLES3 -> WebGL2 (/ws/gl) protocol & executor verified');
 }
 
 console.log('ALL UNIT TESTS PASSED! 🚀');

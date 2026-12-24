@@ -4,7 +4,7 @@ set -e
 # Ensure X11 socket directory exists with proper permissions
 mkdir -p /tmp/.X11-unix 2>/dev/null || true
 chmod 1777 /tmp/.X11-unix 2>/dev/null || true
-rm -f /tmp/.X11-unix/X10 2>/dev/null || true
+rm -f /tmp/.X11-unix/X10 /tmp/x-svelte-gl.sock 2>/dev/null || true
 
 # Start headless PulseAudio with a pipe-sink FIFO for browser audio forwarding
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-$(id -u)}"
@@ -24,8 +24,8 @@ if command -v pulseaudio >/dev/null 2>&1; then
     -n >/dev/null 2>&1 || true
 fi
 
-# Ensure Wine environment is ready if not pre-initialized
-if [ ! -d "${WINEPREFIX:-$HOME/.wine}" ]; then
+# Ensure Wine environment is ready if Wine is installed and prefix is not pre-initialized
+if command -v wineboot >/dev/null 2>&1 && [ ! -d "${WINEPREFIX:-$HOME/.wine}" ]; then
   echo "[entrypoint] Initializing Wine prefix in ${WINEPREFIX:-$HOME/.wine}..."
   DISPLAY= WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init >/dev/null 2>&1 || true
   DISPLAY= wineserver -w >/dev/null 2>&1 || true
@@ -44,6 +44,7 @@ echo "   X-Svelte In-Browser X11 Display Server Container"
 echo "=========================================================="
 echo "  * Web UI & WebSocket endpoint : http://0.0.0.0:6080"
 echo "  * X11 Display Socket          : DISPLAY=:10 (TCP 6010)"
+echo "  * WebGL2 GPU Offload (GLES3)  : ${X_SVELTE_GL_SOCKET:-/tmp/x-svelte-gl.sock} -> /ws/gl"
 echo "  * Wine & X11 Runtimes         : Ready"
 echo "  * User                        : $(id -u -n 2>/dev/null || echo user) (UID $(id -u))"
 echo "=========================================================="

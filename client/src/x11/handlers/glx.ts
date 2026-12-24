@@ -12,11 +12,20 @@ interface GLXContextRecord {
   webgl: GLXWebGLContext | null;
 }
 
+interface GLXDrawableRecord {
+  id: number;
+  width: number;
+  height: number;
+  fbconfigId: number;
+}
+
 interface GLXServerState {
   contexts: Map<number, GLXContextRecord>;
   tagToContext: Map<number, GLXContextRecord>;
+  drawables: Map<number, GLXDrawableRecord>;
   nextTag: number;
   nextDisplayList: number;
+  nextTextureId: number;
 }
 
 const glxStates = new WeakMap<object, GLXServerState>();
@@ -29,20 +38,71 @@ function getGLXState(server: object): GLXServerState {
     s = {
       contexts: new Map(),
       tagToContext: new Map(),
+      drawables: new Map(),
       nextTag: 1,
       nextDisplayList: 1,
+      nextTextureId: 1,
     };
     glxStates.set(server, s);
   }
   return s;
 }
 
+const GL_EXTENSIONS_STR = [
+  'GL_ARB_multitexture',
+  'GL_ARB_texture_env_add',
+  'GL_EXT_bgra',
+  'GL_EXT_blend_color',
+  'GL_EXT_blend_func_separate',
+  'GL_EXT_blend_minmax',
+  'GL_EXT_texture_edge_clamp',
+  'GL_SGIS_generate_mipmap',
+].join(' ');
+
+// GLX Single Reply helper for GetBooleanv / GetIntegerv / GetFloatv / GetDoublev.
+// Per GLX 1.4 spec: n == 1 stores datum inline at byte offset 16 (extraWords = 0);
+// n > 1 appends padded array after the 32-byte header.
+function writeGLXValueReply(
+  seq: number,
+  isLE: boolean,
+  elemSize: 1 | 4 | 8,
+  values: number[],
+  writeElem: (w: BinaryWriter, v: number) => void,
+): Uint8Array {
+  const n = values.length;
+  if (n <= 1) {
+    const w = new BinaryWriter(32, isLE);
+    w.writeCard8(1);
+    w.writeCard8(0);
+    w.writeCard16(seq);
+    w.writeCard32(0); // extraWords = 0
+    w.writeCard32(0); // retval
+    w.writeCard32(n); // size
+    if (n === 1) {
+      writeElem(w, values[0]);
+      for (let i = elemSize; i < 16; i++) w.writeCard8(0);
+    } else {
+      for (let i = 0; i < 16; i++) w.writeCard8(0);
+    }
+    return w.toUint8Array();
+  }
+  const rawBytes = n * elemSize;
+  const padBytes = (4 - (rawBytes % 4)) % 4;
+  const totalBytes = rawBytes + padBytes;
+  const w = new BinaryWriter(32 + totalBytes, isLE);
+  w.writeCard8(1);
+  w.writeCard8(0);
+  w.writeCard16(seq);
+  w.writeCard32(totalBytes / 4);
+  w.writeCard32(0); // retval
+  w.writeCard32(n); // size
+  for (let i = 0; i < 16; i++) w.writeCard8(0);
+  for (const v of values) writeElem(w, v);
+  for (let i = 0; i < padBytes; i++) w.writeCard8(0);
+  return w.toUint8Array();
+}
+
 // Standard GLX visual configs (numProps = 18)
-// 18 properties per visual:
-// 1: vid, 2: class, 3: rgba, 4: redSize, 5: greenSize, 6: blueSize, 7: alphaSize,
-// 8: accumRedSize, 9: accumGreenSize, 10: accumBlueSize, 11: accumAlphaSize,
-// 12: doubleBuffer, 13: stereo, 14: bufferSize, 15: depthSize, 16: stencilSize,
-// 17: auxBuffers, 18: level
 function writeVisualConfig(w: BinaryWriter, vid: number, doubleBuffer: boolean) {
   w.writeCard32(vid);             // 1: visualID
   w.writeCard32(4);                // 2: class (TrueColor = 4)
@@ -108,15 +168,15 @@ function writeFBConfig(w: BinaryWriter, id: number, vid: number, doubleBuffer: b
 }
 
 export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
-  GLX(server, { minorOpcode, reader, payload }, { client, seq, isLE }) {
+  GLX(server, { minorOpcode, reader }, { client, seq, isLE }) {
     const glxState = getGLXState(server);
 
     switch (minorOpcode) {
       case GLX_OPCODES.Render: {
         const contextTag = reader.readCard32();
         const rec = glxState.tagToContext.get(contextTag);
-        if (rec?.webgl) {
-          rec.webgl.executeRenderStream(payload.subarray(8), isLE);
+        if (rec?.webgl && reader.remaining() > 0) {
+          rec.webgl.executeRenderStream(reader.readBytes(reader.remaining()), isLE);
         }
         return;
       }
@@ -127,8 +187,9 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         const reqTotal = reader.readCard16();
         const dataBytes = reader.readCard32();
         const rec = glxState.tagToContext.get(contextTag);
-        if (rec?.webgl && dataBytes > 0) {
-          rec.webgl.executeRenderLarge(reqNum, reqTotal, payload.subarray(16, 16 + dataBytes), isLE);
+        if (rec?.webgl && dataBytes > 0 && reader.remaining() > 0) {
+          const n = Math.min(dataBytes, reader.remaining());
+          rec.webgl.executeRenderLarge(reqNum, reqTotal, reader.readBytes(n), isLE);
         }
         return;
       }
@@ -190,6 +251,86 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         return;
       }
 
+      case GLX_OPCODES.CreateGLXPixmap: {
+        // screen(4), visual(4), pixmap(4), glxpixmap(4)
+        reader.skip(8);
+        const pixmapId = reader.readCard32();
+        const glxPixmapId = reader.readCard32();
+        const pm = server.pixmaps?.get(pixmapId);
+        glxState.drawables.set(glxPixmapId, {
+          id: glxPixmapId,
+          width: pm ? pm.width : 300,
+          height: pm ? pm.height : 300,
+          fbconfigId: 1,
+        });
+        return;
+      }
+
+      case GLX_OPCODES.CreatePixmap: {
+        // screen(4), fbconfig(4), pixmap(4), glxpixmap(4), numAttribs(4)
+        reader.skip(4);
+        const fbconfigId = reader.readCard32();
+        const pixmapId = reader.readCard32();
+        const glxPixmapId = reader.readCard32();
+        const pm = server.pixmaps?.get(pixmapId);
+        glxState.drawables.set(glxPixmapId, {
+          id: glxPixmapId,
+          width: pm ? pm.width : 300,
+          height: pm ? pm.height : 300,
+          fbconfigId: fbconfigId || 1,
+        });
+        return;
+      }
+
+      case GLX_OPCODES.CreatePbuffer: {
+        // screen(4), fbconfig(4), pbuffer(4), numAttribs(4), attribs[2*numAttribs]
+        reader.skip(4);
+        const fbconfigId = reader.readCard32();
+        const pbufferId = reader.readCard32();
+        const numAttribs = reader.remaining() >= 4 ? reader.readCard32() : 0;
+        let width = 300;
+        let height = 300;
+        for (let i = 0; i < numAttribs && reader.remaining() >= 8; i++) {
+          const attr = reader.readCard32();
+          const val = reader.readCard32();
+          if (attr === 0x8041) width = val;       // GLX_PBUFFER_WIDTH
+          else if (attr === 0x8040) height = val; // GLX_PBUFFER_HEIGHT
+        }
+        glxState.drawables.set(pbufferId, {
+          id: pbufferId,
+          width: Math.max(1, width),
+          height: Math.max(1, height),
+          fbconfigId: fbconfigId || 1,
+        });
+        return;
+      }
+
+      case GLX_OPCODES.CreateWindow: {
+        // screen(4), fbconfig(4), window(4), glxwindow(4), numAttribs(4)
+        reader.skip(4);
+        const fbconfigId = reader.readCard32();
+        const winId = reader.readCard32();
+        const glxWinId = reader.readCard32();
+        const win = server.windows?.get(winId);
+        glxState.drawables.set(glxWinId, {
+          id: glxWinId,
+          width: win ? win.width : 300,
+          height: win ? win.height : 300,
+          fbconfigId: fbconfigId || 1,
+        });
+        return;
+      }
+
+      case GLX_OPCODES.DestroyGLXPixmap:
+      case GLX_OPCODES.DestroyPixmap:
+      case GLX_OPCODES.DestroyPbuffer:
+      case GLX_OPCODES.DestroyWindow: {
+        if (reader.remaining() >= 4) {
+          glxState.drawables.delete(reader.readCard32());
+        }
+        return;
+      }
+
       case GLX_OPCODES.SwapBuffers: {
         const contextTag = reader.readCard32();
         const drawable = reader.readCard32();
@@ -232,7 +373,7 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
           str = 'GLX_ARB_create_context GLX_ARB_create_context_profile GLX_EXT_visual_info GLX_EXT_visual_rating GLX_SGIX_fbconfig GLX_SGIX_pbuffer GLX_SGI_make_current_read';
         }
 
-        const strLen = str.length + 1; // include null terminator
+        const strLen = str.length + 1;
         const padBytes = (4 - (strLen % 4)) % 4;
         const totalStrBytes = strLen + padBytes;
         const extraWords = totalStrBytes / 4;
@@ -242,11 +383,11 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         w.writeCard8(0);
         w.writeCard16(seq);
         w.writeCard32(extraWords);
-        w.writeCard32(0); // pad1
-        w.writeCard32(strLen); // n = length including null
+        w.writeCard32(0);
+        w.writeCard32(strLen);
         for (let i = 0; i < 16; i++) w.writeCard8(0);
         w.writeString(str);
-        w.writeCard8(0); // null terminator
+        w.writeCard8(0);
         for (let i = 0; i < padBytes; i++) w.writeCard8(0);
         server.sendToClient(client.id, w.toUint8Array());
         server.addLog(`GLX: QueryServerString name=${name} -> "${str}"`, 'x11');
@@ -281,10 +422,10 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         const _screen = reader.readCard32();
         const numVisuals = 2;
         const numProps = 18;
-        const extraWords = numVisuals * numProps; // 36 words = 144 bytes
+        const extraWords = numVisuals * numProps;
 
         const w = new BinaryWriter(32 + extraWords * 4, isLE);
-        w.writeCard8(1); // Reply
+        w.writeCard8(1);
         w.writeCard8(0);
         w.writeCard16(seq);
         w.writeCard32(extraWords);
@@ -292,9 +433,7 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         w.writeCard32(numProps);
         for (let i = 0; i < 16; i++) w.writeCard8(0);
 
-        // Visual 1: Double-buffered (vid = 0x20)
         writeVisualConfig(w, 0x20, true);
-        // Visual 2: Single-buffered (vid = 0x20)
         writeVisualConfig(w, 0x20, false);
 
         server.sendToClient(client.id, w.toUint8Array());
@@ -317,9 +456,7 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         w.writeCard32(numAttribs);
         for (let i = 0; i < 16; i++) w.writeCard8(0);
 
-        // FBConfig 1: Double-buffered
         writeFBConfig(w, 1, 0x20, true);
-        // FBConfig 2: Single-buffered
         writeFBConfig(w, 2, 0x20, false);
 
         server.sendToClient(client.id, w.toUint8Array());
@@ -362,7 +499,11 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
           tag = rec.tag;
           glxState.tagToContext.set(tag, rec);
           const win = server.windows?.get(drawable);
-          if (win && rec.webgl) rec.webgl.ensureSize(win.width, win.height);
+          const glxDraw = glxState.drawables.get(drawable);
+          if (rec.webgl) {
+            if (win) rec.webgl.ensureSize(win.width, win.height);
+            else if (glxDraw) rec.webgl.ensureSize(glxDraw.width, glxDraw.height);
+          }
         }
 
         const w = new BinaryWriter(32, isLE);
@@ -397,7 +538,11 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
           tag = rec.tag;
           glxState.tagToContext.set(tag, rec);
           const win = server.windows?.get(drawable);
-          if (win && rec.webgl) rec.webgl.ensureSize(win.width, win.height);
+          const glxDraw = glxState.drawables.get(drawable);
+          if (rec.webgl) {
+            if (win) rec.webgl.ensureSize(win.width, win.height);
+            else if (glxDraw) rec.webgl.ensureSize(glxDraw.width, glxDraw.height);
+          }
         }
 
         const w = new BinaryWriter(32, isLE);
@@ -427,28 +572,30 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
 
       case GLX_OPCODES.GetDrawableAttributes: {
         const drawable = reader.readCard32();
-        const win = server.windows.get(drawable);
-        const width = win ? win.width : 300;
-        const height = win ? win.height : 300;
+        const win = server.windows?.get(drawable);
+        const glxDraw = glxState.drawables.get(drawable);
+        const width = win ? win.width : (glxDraw ? glxDraw.width : 300);
+        const height = win ? win.height : (glxDraw ? glxDraw.height : 300);
+        const fbconfigId = glxDraw ? glxDraw.fbconfigId : 1;
 
         const attrs: [number, number][] = [
-          [0x801d, width],  // GLX_WIDTH
-          [0x801e, height], // GLX_HEIGHT
-          [0x8013, 1],      // GLX_FBCONFIG_ID
-          [0x800b, 0x20],   // GLX_VISUAL_ID
-          [0x801b, 1],      // GLX_PRESERVED_CONTENTS
+          [0x801d, width],      // GLX_WIDTH
+          [0x801e, height],     // GLX_HEIGHT
+          [0x8013, fbconfigId], // GLX_FBCONFIG_ID
+          [0x800b, 0x20],       // GLX_VISUAL_ID
+          [0x801b, 1],          // GLX_PRESERVED_CONTENTS
         ];
 
         const numAttribs = attrs.length;
-        const extraWords = numAttribs * 2; // each attrib is 2 words (attr, val)
+        const extraWords = numAttribs * 2;
 
         const w = new BinaryWriter(32 + extraWords * 4, isLE);
-        w.writeCard8(1); // Reply
+        w.writeCard8(1);
         w.writeCard8(0);
         w.writeCard16(seq);
         w.writeCard32(extraWords);
         w.writeCard32(numAttribs);
-        for (let i = 0; i < 20; i++) w.writeCard8(0); // pad2..pad6 = 20 bytes
+        for (let i = 0; i < 20; i++) w.writeCard8(0);
 
         for (const [attr, val] of attrs) {
           w.writeCard32(attr);
@@ -463,8 +610,8 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
       case GLX_OPCODES.QueryContext: {
         const _ctx = reader.readCard32();
         const attrs: [number, number][] = [
-          [0x8013, 1],    // GLX_FBCONFIG_ID
-          [0x8011, 1],    // GLX_RENDER_TYPE
+          [0x8013, 1], // GLX_FBCONFIG_ID
+          [0x8011, 1], // GLX_RENDER_TYPE
         ];
         const numAttribs = attrs.length;
         const extraWords = numAttribs * 2;
@@ -487,7 +634,8 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         return;
       }
 
-      // Indirect GLX Single Opcodes (X_GLsop_*)
+      // --- Indirect GLX Single Opcodes (X_GLsop_*) ---
+
       case 101: {
         // NewList: tag(4), list(4), mode(4)
         const tag = reader.readCard32();
@@ -515,10 +663,16 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
 
       case 104: {
         // GenLists: tag(4), range(4) -> reply base(4)
-        reader.skip(4);
+        const tag = reader.readCard32();
         const range = reader.readInt32();
-        const base = range > 0 ? glxState.nextDisplayList : 0;
-        if (range > 0) glxState.nextDisplayList += range;
+        const webgl = glxState.tagToContext.get(tag)?.webgl;
+        let base = 0;
+        if (webgl) {
+          base = webgl.genLists(range);
+        } else if (range > 0) {
+          base = glxState.nextDisplayList;
+          glxState.nextDisplayList += range;
+        }
         const w = new BinaryWriter(32, isLE);
         w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
         w.writeCard32(base);
@@ -527,9 +681,8 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         return;
       }
 
-      case 108: // Finish
-      case 115: {
-        // GetError -> 0 (GL_NO_ERROR)
+      case 108: {
+        // Finish
         const w = new BinaryWriter(32, isLE);
         w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
         for (let i = 0; i < 24; i++) w.writeCard8(0);
@@ -537,45 +690,133 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         return;
       }
 
+      case 109: {
+        // PixelStoref: tag(4), pname(4), param(f32)
+        const tag = reader.readCard32();
+        const pname = reader.readCard32();
+        const raw = reader.remaining() >= 4 ? reader.readBytes(4) : null;
+        const param = raw ? new DataView(raw.buffer, raw.byteOffset, 4).getFloat32(0, isLE) : 0;
+        glxState.tagToContext.get(tag)?.webgl?.pixelStore(pname, param);
+        return;
+      }
+
+      case 110: {
+        // PixelStorei: tag(4), pname(4), param(i32)
+        const tag = reader.readCard32();
+        const pname = reader.readCard32();
+        const param = reader.readInt32();
+        glxState.tagToContext.get(tag)?.webgl?.pixelStore(pname, param);
+        return;
+      }
+
+      case 111: {
+        // ReadPixels: tag(4), x(4), y(4), width(4), height(4), format(4), type(4), swapBytes(1), lsbFirst(1)
+        const tag = reader.readCard32();
+        const x = reader.readInt32();
+        const y = reader.readInt32();
+        const width = reader.readInt32();
+        const height = reader.readInt32();
+        const format = reader.readCard32();
+        const type = reader.readCard32();
+        const webgl = glxState.tagToContext.get(tag)?.webgl;
+        const pixels = webgl
+          ? webgl.readPixels(x, y, width, height, format, type)
+          : new Uint8Array(Math.max(0, width) * Math.max(0, height) * 4);
+        const padBytes = (4 - (pixels.byteLength % 4)) % 4;
+        const totalBytes = pixels.byteLength + padBytes;
+        const w = new BinaryWriter(32 + totalBytes, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq);
+        w.writeCard32(totalBytes / 4);
+        for (let i = 0; i < 24; i++) w.writeCard8(0);
+        w.writeBytes(pixels);
+        for (let i = 0; i < padBytes; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
       case 112: {
-        // GetBooleanv -> 1 byte = 0
+        // GetBooleanv: tag(4), pname(4)
+        const tag = reader.readCard32();
+        const pname = reader.readCard32();
+        const webgl = glxState.tagToContext.get(tag)?.webgl;
+        const vals = webgl ? webgl.getBooleanv(pname) : [0];
+        server.sendToClient(
+          client.id,
+          writeGLXValueReply(seq, isLE, 1, vals, (w, v) => w.writeCard8(v ? 1 : 0)),
+        );
+        return;
+      }
+
+      case 114: {
+        // GetDoublev: tag(4), pname(4)
+        const tag = reader.readCard32();
+        const pname = reader.readCard32();
+        const webgl = glxState.tagToContext.get(tag)?.webgl;
+        const vals = webgl ? webgl.getDoublev(pname) : [0];
+        const tmp = new ArrayBuffer(8);
+        const dv = new DataView(tmp);
+        const bytes = new Uint8Array(tmp);
+        server.sendToClient(
+          client.id,
+          writeGLXValueReply(seq, isLE, 8, vals, (w, v) => {
+            dv.setFloat64(0, v, isLE);
+            w.writeBytes(bytes);
+          }),
+        );
+        return;
+      }
+
+      case 115: {
+        // GetError
+        const tag = reader.readCard32();
+        const err = glxState.tagToContext.get(tag)?.webgl?.getError() ?? 0;
         const w = new BinaryWriter(32, isLE);
         w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
-        w.writeCard32(0); // pad
-        w.writeCard32(1); // n = 1
-        for (let i = 0; i < 16; i++) w.writeCard8(0);
+        w.writeCard32(err);
+        for (let i = 0; i < 20; i++) w.writeCard8(0);
         server.sendToClient(client.id, w.toUint8Array());
         return;
       }
 
       case 116: {
-        // GetFloatv -> 1 float = 1.0
-        const w = new BinaryWriter(32, isLE);
-        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
-        w.writeCard32(0);
-        w.writeCard32(1);
-        w.writeCard32(0x3f800000); // 1.0f
-        for (let i = 0; i < 12; i++) w.writeCard8(0);
-        server.sendToClient(client.id, w.toUint8Array());
+        // GetFloatv: tag(4), pname(4)
+        const tag = reader.readCard32();
+        const pname = reader.readCard32();
+        const webgl = glxState.tagToContext.get(tag)?.webgl;
+        const vals = webgl ? webgl.getFloatv(pname) : [1.0];
+        const tmp = new ArrayBuffer(4);
+        const dv = new DataView(tmp);
+        const bytes = new Uint8Array(tmp);
+        server.sendToClient(
+          client.id,
+          writeGLXValueReply(seq, isLE, 4, vals, (w, v) => {
+            dv.setFloat32(0, v, isLE);
+            w.writeBytes(bytes);
+          }),
+        );
         return;
       }
 
       case 117: {
         // GetIntegerv: tag(4), pname(4)
-        reader.skip(4);
+        const tag = reader.readCard32();
         const pname = reader.readCard32();
-        let val = 16;
-        if (pname === 0x0d33) val = 4096; // GL_MAX_TEXTURE_SIZE
-        else if (pname === 0x0d31) val = 8; // GL_MAX_LIGHTS
-        else if (pname === 0x0d36) val = 32; // GL_MAX_MODELVIEW_STACK_DEPTH
-        else if (pname === 0x0d38) val = 16; // GL_MAX_PROJECTION_STACK_DEPTH
-        const w = new BinaryWriter(32, isLE);
-        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
-        w.writeCard32(0); // pad
-        w.writeCard32(1); // n = 1
-        w.writeInt32(val);
-        for (let i = 0; i < 12; i++) w.writeCard8(0);
-        server.sendToClient(client.id, w.toUint8Array());
+        const webgl = glxState.tagToContext.get(tag)?.webgl;
+        let vals: number[];
+        if (webgl) {
+          vals = webgl.getIntegerv(pname);
+        } else {
+          let val = 16;
+          if (pname === 0x0d33) val = 4096;      // GL_MAX_TEXTURE_SIZE
+          else if (pname === 0x0d31) val = 8;    // GL_MAX_LIGHTS
+          else if (pname === 0x0d36) val = 32;   // GL_MAX_MODELVIEW_STACK_DEPTH
+          else if (pname === 0x0d38) val = 16;   // GL_MAX_PROJECTION_STACK_DEPTH
+          vals = [val];
+        }
+        server.sendToClient(
+          client.id,
+          writeGLXValueReply(seq, isLE, 4, vals, (w, v) => w.writeInt32(v)),
+        );
         return;
       }
 
@@ -586,7 +827,7 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         let str = '1.4 X-Svelte WebGL2';
         if (name === 0x1f00) str = 'X-Svelte'; // GL_VENDOR
         else if (name === 0x1f01) str = 'X-Svelte Browser WebGL2'; // GL_RENDERER
-        else if (name === 0x1f03) str = ''; // GL_EXTENSIONS
+        else if (name === 0x1f03) str = GL_EXTENSIONS_STR; // GL_EXTENSIONS
         const strLen = str.length + 1;
         const padBytes = (4 - (strLen % 4)) % 4;
         const w = new BinaryWriter(32 + strLen + padBytes, isLE);
@@ -615,15 +856,73 @@ export const glxHandlerMap: TypedHandlerMap<ExtensionSubRequest<'GLX'>> = {
         return;
       }
 
+      case 141: {
+        // IsList: tag(4), list(4)
+        const tag = reader.readCard32();
+        const listId = reader.readCard32();
+        const isList = glxState.tagToContext.get(tag)?.webgl?.isList(listId) ? 1 : 0;
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard32(isList);
+        for (let i = 0; i < 20; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case 144: {
+        // DeleteTextures: tag(4), n(4), textures[n]
+        const tag = reader.readCard32();
+        const n = reader.readInt32();
+        const ids: number[] = [];
+        for (let i = 0; i < n && reader.remaining() >= 4; i++) {
+          ids.push(reader.readCard32());
+        }
+        glxState.tagToContext.get(tag)?.webgl?.deleteTextures(ids);
+        return;
+      }
+
+      case 145: {
+        // GenTextures: tag(4), n(4) -> always_array reply with n CARD32 texture IDs
+        const tag = reader.readCard32();
+        const n = Math.max(0, Math.min(reader.readInt32(), 65536));
+        const webgl = glxState.tagToContext.get(tag)?.webgl;
+        const ids: number[] = webgl
+          ? webgl.genTextures(n)
+          : Array.from({ length: n }, () => glxState.nextTextureId++);
+        const w = new BinaryWriter(32 + ids.length * 4, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq);
+        w.writeCard32(ids.length);
+        w.writeCard32(0); // retval
+        w.writeCard32(ids.length); // size
+        for (let i = 0; i < 16; i++) w.writeCard8(0);
+        for (const id of ids) w.writeCard32(id);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
+      case 146: {
+        // IsTexture: tag(4), texture(4)
+        const tag = reader.readCard32();
+        const texId = reader.readCard32();
+        const isTex = glxState.tagToContext.get(tag)?.webgl?.isTexture(texId) ? 1 : 0;
+        const w = new BinaryWriter(32, isLE);
+        w.writeCard8(1); w.writeCard8(0); w.writeCard16(seq); w.writeCard32(0);
+        w.writeCard32(isTex);
+        for (let i = 0; i < 20; i++) w.writeCard8(0);
+        server.sendToClient(client.id, w.toUint8Array());
+        return;
+      }
+
       case 142: // Flush (void)
       case GLX_OPCODES.WaitGL:
       case GLX_OPCODES.WaitX:
+      case GLX_OPCODES.CopyContext:
+      case GLX_OPCODES.UseXFont:
+      case GLX_OPCODES.VendorPrivate:
       case GLX_OPCODES.ChangeDrawableAttributes:
       case GLX_OPCODES.ClientInfo:
       case GLX_OPCODES.SetClientInfoARB:
-      case GLX_OPCODES.SetClientInfo2ARB:
-      case GLX_OPCODES.CreateWindow:
-      case GLX_OPCODES.DestroyWindow: {
+      case GLX_OPCODES.SetClientInfo2ARB: {
         return;
       }
 

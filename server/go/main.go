@@ -104,6 +104,7 @@ type BridgeApp struct {
 	cfg          BridgeConfig
 	hub          *Hub
 	audio        *AudioHub
+	gl           *GLHub
 	printers     *printStore
 	wsUpgrader   websocket.Upgrader
 	zstdUpgrader websocket.Upgrader
@@ -124,6 +125,7 @@ func newBridgeApp(cfg BridgeConfig) *BridgeApp {
 		cfg:          cfg,
 		hub:          h,
 		audio:        newAudioHub(cfg.AudioRate, cfg.AudioChannels, originCheck, h.allowsSession),
+		gl:           newGLHub(originCheck, h.allowsSession),
 		printers:     printers,
 		wsUpgrader:   websocket.Upgrader{CheckOrigin: originCheck, EnableCompression: true},
 		zstdUpgrader: websocket.Upgrader{CheckOrigin: originCheck, EnableCompression: false},
@@ -829,6 +831,8 @@ func (app *BridgeApp) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		"winefile":     {"wine", "winefile.exe"},
 		"glxgears":     {"glxgears"},
 		"glxinfo":      {"xterm", "-title", "GLX Info", "-hold", "-e", "glxinfo"},
+		"es2gears":     {"es2gears_x11"},
+		"es2info":      {"xterm", "-title", "ES2 Info", "-hold", "-e", "es2_info"},
 		"onlyoffice":   {"onlyoffice-desktopeditors", "--no-sandbox", "--disable-gpu", "--disable-gpu-compositing", "--disable-dev-shm-usage"},
 	}
 
@@ -859,7 +863,7 @@ func (app *BridgeApp) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	if ippPort > 0 {
 		cmdEnv = append(cmdEnv, fmt.Sprintf("CUPS_SERVER=127.0.0.1:%d", ippPort))
 	}
-	if appName == "glxgears" {
+	if appName == "glxgears" || appName == "glxinfo" {
 		// Offload legacy GL 1.x apps to browser WebGL2 via Indirect GLX
 		cmdEnv = append(cmdEnv, "LIBGL_ALWAYS_INDIRECT=1")
 	}
@@ -893,11 +897,15 @@ func (app *BridgeApp) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	cmdEnv = append(cmdEnv, "PATH="+currentPath)
 
-	// Set library paths if available
+	// Set library paths if available (including browser WebGL2 EGL/GLES3 offload shim)
+	var libDirs []string
+	if fi, err := os.Stat("/opt/x-svelte/gl"); err == nil && fi.IsDir() && appName != "onlyoffice" {
+		libDirs = append(libDirs, "/opt/x-svelte/gl")
+	}
 	if homeDir != "" {
 		localLib := filepath.Join(homeDir, ".local/lib")
 		if fi, err := os.Stat(localLib); err == nil && fi.IsDir() {
-			cmdEnv = append(cmdEnv, "LD_LIBRARY_PATH="+localLib+":"+os.Getenv("LD_LIBRARY_PATH"))
+			libDirs = append(libDirs, localLib)
 		}
 		tclPath := filepath.Join(homeDir, ".local/usr/share/tcltk/tcl8.6")
 		if fi, err := os.Stat(tclPath); err == nil && fi.IsDir() {
@@ -907,6 +915,14 @@ func (app *BridgeApp) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		if fi, err := os.Stat(tkPath); err == nil && fi.IsDir() {
 			cmdEnv = append(cmdEnv, "TK_LIBRARY="+tkPath)
 		}
+	}
+	if len(libDirs) > 0 {
+		existing := os.Getenv("LD_LIBRARY_PATH")
+		joined := strings.Join(libDirs, ":")
+		if existing != "" {
+			joined = joined + ":" + existing
+		}
+		cmdEnv = append(cmdEnv, "LD_LIBRARY_PATH="+joined)
 	}
 
 	cmd.Env = cmdEnv
@@ -997,6 +1013,7 @@ func (app *BridgeApp) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", app.handleWS)
 	mux.HandleFunc("/ws/audio", app.audio.HandleWS)
+	mux.HandleFunc("/ws/gl", app.gl.HandleWS)
 	mux.HandleFunc("/api/session", app.handleSession)
 	mux.HandleFunc("/api/launch", app.handleLaunch)
 	mux.HandleFunc("/api/kill-all", app.handleKillAll)
@@ -1335,6 +1352,11 @@ func main() {
 	audioFIFOFlag := flag.String("audio-fifo", defaultAudioFIFO, "PulseAudio pipe-sink PCM FIFO path (empty to disable audio forwarding)")
 	audioRateFlag := flag.Int("audio-rate", 48000, "Audio PCM sample rate in Hz")
 	audioChannelsFlag := flag.Int("audio-channels", 2, "Audio PCM channel count (1=mono, 2=stereo)")
+	defaultGLSocket := os.Getenv("X_SVELTE_GL_SOCKET")
+	if defaultGLSocket == "" {
+		defaultGLSocket = "/tmp/x-svelte-gl.sock"
+	}
+	glSocketFlag := flag.String("gl-socket", defaultGLSocket, "UNIX socket path for EGL/GLES3 browser WebGL2 offload (empty to disable)")
 	flag.Parse()
 
 	filesRoot, err := resolveFilesRoot(*filesDirFlag)
@@ -1437,6 +1459,11 @@ func main() {
 	// 3. Start PulseAudio pipe-sink audio streamer (optional, waits silently if FIFO is absent)
 	if *audioFIFOFlag != "" {
 		go app.audio.RunFIFO(context.Background(), *audioFIFOFlag)
+	}
+
+	// 3b. Start EGL/GLES3 -> Browser WebGL2 offload socket listener (optional)
+	if *glSocketFlag != "" {
+		go app.gl.RunUnix(context.Background(), *glSocketFlag)
 	}
 
 	// 4. Start Virtual IPP PDF printer (optional)
