@@ -1,0 +1,42 @@
+#!/sbin/openrc-run
+
+name="x-svelte"
+description="X-Svelte In-Browser X11 Display Server Bridge"
+
+: "${X_SVELTE_USER:=x-svelte}"
+: "${X_SVELTE_GROUP:=x-svelte}"
+: "${X_SVELTE_HOME:=/var/lib/x-svelte}"
+: "${X_SVELTE_BIND:=127.0.0.1}"
+: "${X_SVELTE_WS_PORT:=6080}"
+: "${X_SVELTE_DISPLAY:=10}"
+: "${X_SVELTE_IPP_PORT:=6631}"
+: "${X_SVELTE_FILES_DIR:=${X_SVELTE_HOME}/files}"
+: "${X_SVELTE_GL_SOCKET:=/tmp/x-svelte-gl.sock}"
+: "${X_SVELTE_AUDIO_FIFO:=/tmp/x-svelte-audio.pcm}"
+
+command="/usr/bin/x11-bridge"
+command_args="-bind ${X_SVELTE_BIND} -ws-port ${X_SVELTE_WS_PORT} -display ${X_SVELTE_DISPLAY} -ipp-port ${X_SVELTE_IPP_PORT} -static /usr/share/x-svelte/dist ${X_SVELTE_EXTRA_ARGS:-}"
+command_user="${X_SVELTE_USER}:${X_SVELTE_GROUP}"
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+directory="${X_SVELTE_HOME}"
+output_log="/var/log/${RC_SVCNAME}.log"
+error_log="/var/log/${RC_SVCNAME}.log"
+
+depend() {
+	need net
+	after firewall
+}
+
+start_pre() {
+	checkpath -d -m 1777 /tmp/.X11-unix
+	checkpath -d -o "${command_user}" -m 0755 "${X_SVELTE_HOME}" "${X_SVELTE_FILES_DIR}"
+	checkpath -f -o "${command_user}" -m 0644 "${output_log}"
+	export HOME="${X_SVELTE_HOME}"
+	export X_SVELTE_FILES_DIR
+	export X_SVELTE_GL_SOCKET
+	export X_SVELTE_AUDIO_FIFO
+	if [ -n "${X_SVELTE_ALLOWED_ORIGINS:-}" ]; then
+		export X_SVELTE_ALLOWED_ORIGINS
+	fi
+}

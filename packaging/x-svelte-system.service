@@ -1,0 +1,26 @@
+[Unit]
+Description=X-Svelte In-Browser X11 Display Server Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=x-svelte
+Group=x-svelte
+WorkingDirectory=/var/lib/x-svelte
+StateDirectory=x-svelte
+Environment=HOME=/var/lib/x-svelte
+Environment=X_SVELTE_BIND=127.0.0.1
+Environment=X_SVELTE_WS_PORT=6080
+Environment=X_SVELTE_DISPLAY=10
+Environment=X_SVELTE_IPP_PORT=6631
+Environment=X_SVELTE_FILES_DIR=/var/lib/x-svelte/files
+Environment=X_SVELTE_GL_SOCKET=/tmp/x-svelte-gl.sock
+Environment=X_SVELTE_AUDIO_FIFO=/tmp/x-svelte-audio.pcm
+EnvironmentFile=-/etc/default/x-svelte
+ExecStart=/usr/bin/x11-bridge -bind ${X_SVELTE_BIND} -ws-port ${X_SVELTE_WS_PORT} -display ${X_SVELTE_DISPLAY} -ipp-port ${X_SVELTE_IPP_PORT} -static /usr/share/x-svelte/dist $X_SVELTE_EXTRA_ARGS
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

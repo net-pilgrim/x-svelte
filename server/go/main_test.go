@@ -78,6 +78,18 @@ func TestSessionCookieAndOriginChecks(t *testing.T) {
 	if got := resolveStaticDir("/nonexistent/explicit", devDir, installedDir); got != "/nonexistent/explicit" {
 		t.Fatalf("explicit -static flag must not be overridden, got %q", got)
 	}
+
+	// GL shim directory resolution falls back from container path to package path
+	missingGL := filepath.Join(devDir, "missing-gl")
+	if got := resolveGLShimDir(devDir, installedDir); got != devDir {
+		t.Fatalf("expected first existing GL shim dir %q, got %q", devDir, got)
+	}
+	if got := resolveGLShimDir(missingGL, installedDir); got != installedDir {
+		t.Fatalf("expected fallback GL shim dir %q, got %q", installedDir, got)
+	}
+	if got := resolveGLShimDir(missingGL); got != "" {
+		t.Fatalf("expected empty GL shim dir when none exist, got %q", got)
+	}
 }
 
 func TestWebSocketSubprotocolSessionRestore(t *testing.T) {

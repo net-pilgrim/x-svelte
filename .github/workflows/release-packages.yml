@@ -73,6 +73,56 @@ jobs:
             grep -q "statically linked" <<< "${file_info}"
           done
 
+      - name: Set up QEMU for arm64 musl shim build
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build EGL/GLES3 WebGL2 shim (glibc & musl)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+          for arch in amd64 arm64; do
+            if [[ "${arch}" == "amd64" ]]; then
+              cc="gcc"
+              elf_arch="x86-64"
+            else
+              cc="aarch64-linux-gnu-gcc"
+              elf_arch="ARM aarch64"
+            fi
+            mkdir -p "dist/glshim-glibc-${arch}"
+            make -C server/glshim clean all CC="${cc}"
+            install -m 0755 server/glshim/libEGL.so.1 server/glshim/libGLESv2.so.2 "dist/glshim-glibc-${arch}/"
+            for so in libEGL.so.1 libGLESv2.so.2; do
+              file "dist/glshim-glibc-${arch}/${so}" | grep -q "${elf_arch}"
+              readelf -d "dist/glshim-glibc-${arch}/${so}" | grep -q "libc\.so\.6"
+            done
+          done
+          make -C server/glshim clean
+
+          for arch in amd64 arm64; do
+            if [[ "${arch}" == "amd64" ]]; then
+              elf_arch="x86-64"
+            else
+              elf_arch="ARM aarch64"
+            fi
+            mkdir -p "dist/glshim-musl-${arch}"
+            docker run --rm --platform "linux/${arch}" \
+              -v "${PWD}/server/glshim:/src:ro" \
+              -v "${PWD}/dist/glshim-musl-${arch}:/out" \
+              alpine:3.21 sh -eu -c '
+                apk add --no-cache gcc musl-dev make >/dev/null
+                cp -a /src /tmp/glshim
+                make -C /tmp/glshim clean all
+                install -m 0755 /tmp/glshim/libEGL.so.1 /tmp/glshim/libGLESv2.so.2 /out/
+              '
+            for so in libEGL.so.1 libGLESv2.so.2; do
+              file "dist/glshim-musl-${arch}/${so}" | grep -q "${elf_arch}"
+              readelf -d "dist/glshim-musl-${arch}/${so}" | grep -q "libc\.musl-"
+            done
+          done
+
       - name: Install nFPM
         run: |
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.2
@@ -85,6 +135,11 @@ jobs:
           for arch in amd64 arm64; do
             export ARCH="${arch}"
             for fmt in deb rpm apk; do
+              if [[ "${fmt}" == "apk" ]]; then
+                export LIBC="musl"
+              else
+                export LIBC="glibc"
+              fi
               nfpm package --config packaging/nfpm.yaml --packager "${fmt}" --target dist/packages/
             done
           done
@@ -98,25 +153,44 @@ jobs:
             files="$(dpkg-deb -c "${f}")"
             grep -q "Package: x-svelte" <<< "${info}"
             grep -q "/usr/bin/x11-bridge" <<< "${files}"
+            grep -q "/usr/lib/x-svelte/gl/libEGL.so.1" <<< "${files}"
+            grep -q "/usr/lib/x-svelte/gl/libEGL.so -> libEGL.so.1" <<< "${files}"
+            grep -q "/usr/lib/x-svelte/gl/libGLESv2.so.2" <<< "${files}"
+            grep -q "/usr/lib/x-svelte/gl/libGLESv2.so -> libGLESv2.so.2" <<< "${files}"
             grep -q "/usr/share/x-svelte/dist/index.html" <<< "${files}"
             grep -q "/usr/share/x-svelte/dist/assets/" <<< "${files}"
             grep -q "/usr/lib/systemd/user/x-svelte.service" <<< "${files}"
+            grep -q "/usr/lib/systemd/system/x-svelte.service" <<< "${files}"
+            grep -q "/etc/default/x-svelte" <<< "${files}"
           done
           for f in dist/packages/*.rpm; do
             info="$(rpm -qp --nosignature -i "${f}")"
             files="$(rpm -qp --nosignature -l "${f}")"
             grep -q "Name.*: x-svelte" <<< "${info}"
             grep -q "^/usr/bin/x11-bridge$" <<< "${files}"
+            grep -q "^/usr/lib/x-svelte/gl/libEGL.so.1$" <<< "${files}"
+            grep -q "^/usr/lib/x-svelte/gl/libEGL.so$" <<< "${files}"
+            grep -q "^/usr/lib/x-svelte/gl/libGLESv2.so.2$" <<< "${files}"
+            grep -q "^/usr/lib/x-svelte/gl/libGLESv2.so$" <<< "${files}"
             grep -q "^/usr/share/x-svelte/dist/index.html$" <<< "${files}"
             grep -q "/usr/share/x-svelte/dist/assets/" <<< "${files}"
             grep -q "^/usr/lib/systemd/user/x-svelte.service$" <<< "${files}"
+            grep -q "^/usr/lib/systemd/system/x-svelte.service$" <<< "${files}"
+            grep -q "^/etc/default/x-svelte$" <<< "${files}"
           done
           for f in dist/packages/*.apk; do
             files="$(gunzip -c "${f}" | tar -itf -)"
             grep -q "^\.PKGINFO$" <<< "${files}"
+            grep -q "^\.post-install$" <<< "${files}"
             grep -q "usr/bin/x11-bridge$" <<< "${files}"
+            grep -q "usr/lib/x-svelte/gl/libEGL.so.1$" <<< "${files}"
+            grep -q "usr/lib/x-svelte/gl/libEGL.so$" <<< "${files}"
+            grep -q "usr/lib/x-svelte/gl/libGLESv2.so.2$" <<< "${files}"
+            grep -q "usr/lib/x-svelte/gl/libGLESv2.so$" <<< "${files}"
             grep -q "usr/share/x-svelte/dist/index.html$" <<< "${files}"
             grep -q "usr/share/x-svelte/dist/assets/" <<< "${files}"
+            grep -q "etc/init.d/x-svelte$" <<< "${files}"
+            grep -q "etc/conf.d/x-svelte$" <<< "${files}"
           done
 
       - name: Upload package artifacts

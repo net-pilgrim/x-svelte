@@ -899,8 +899,10 @@ func (app *BridgeApp) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 	// Set library paths if available (including browser WebGL2 EGL/GLES3 offload shim)
 	var libDirs []string
-	if fi, err := os.Stat("/opt/x-svelte/gl"); err == nil && fi.IsDir() && appName != "onlyoffice" {
-		libDirs = append(libDirs, "/opt/x-svelte/gl")
+	if appName != "onlyoffice" {
+		if glDir := resolveGLShimDir("/opt/x-svelte/gl", "/usr/lib/x-svelte/gl"); glDir != "" {
+			libDirs = append(libDirs, glDir)
+		}
 	}
 	if homeDir != "" {
 		localLib := filepath.Join(homeDir, ".local/lib")
@@ -1331,6 +1333,15 @@ func resolveStaticDir(configured, devDefault, installedDefault string) string {
 		}
 	}
 	return devDefault
+}
+
+func resolveGLShimDir(candidates ...string) string {
+	for _, candidate := range candidates {
+		if fi, err := os.Stat(candidate); err == nil && fi.IsDir() {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func main() {

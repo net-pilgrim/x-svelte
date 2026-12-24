@@ -7,7 +7,8 @@ priority: optional
 maintainer: X-Svelte Maintainers <https://github.com/net-pilgrim/x-svelte>
 description: |
   In-browser X11 display server via WebSocket.
-  Ships the static x11-bridge Go daemon and built Svelte 5 web frontend.
+  Ships the static x11-bridge Go daemon, built Svelte 5 web frontend,
+  and EGL/GLES3 -> Browser WebGL2 offload shim (/usr/lib/x-svelte/gl).
 vendor: X-Svelte
 homepage: https://github.com/net-pilgrim/x-svelte
 license: AGPL-3.0-only
@@ -18,6 +19,26 @@ contents:
     expand: true
     file_info:
       mode: 0755
+
+  - src: dist/glshim-${LIBC}-${ARCH}/libEGL.so.1
+    dst: /usr/lib/x-svelte/gl/libEGL.so.1
+    expand: true
+    file_info:
+      mode: 0755
+
+  - src: dist/glshim-${LIBC}-${ARCH}/libGLESv2.so.2
+    dst: /usr/lib/x-svelte/gl/libGLESv2.so.2
+    expand: true
+    file_info:
+      mode: 0755
+
+  - src: libEGL.so.1
+    dst: /usr/lib/x-svelte/gl/libEGL.so
+    type: symlink
+
+  - src: libGLESv2.so.2
+    dst: /usr/lib/x-svelte/gl/libGLESv2.so
+    type: symlink
 
   - src: client/dist/
     dst: /usr/share/x-svelte/dist
@@ -35,10 +56,52 @@ contents:
     file_info:
       mode: 0644
 
+  - src: packaging/x-svelte-system.service
+    dst: /usr/lib/systemd/system/x-svelte.service
+    packager: deb
+    file_info:
+      mode: 0644
+
+  - src: packaging/x-svelte-system.service
+    dst: /usr/lib/systemd/system/x-svelte.service
+    packager: rpm
+    file_info:
+      mode: 0644
+
+  - src: packaging/x-svelte.env
+    dst: /etc/default/x-svelte
+    type: config|noreplace
+    packager: deb
+    file_info:
+      mode: 0644
+
+  - src: packaging/x-svelte.env
+    dst: /etc/default/x-svelte
+    type: config|noreplace
+    packager: rpm
+    file_info:
+      mode: 0644
+
+  - src: packaging/x-svelte.initd
+    dst: /etc/init.d/x-svelte
+    packager: apk
+    file_info:
+      mode: 0755
+
+  - src: packaging/x-svelte.env
+    dst: /etc/conf.d/x-svelte
+    type: config|noreplace
+    packager: apk
+    file_info:
+      mode: 0644
+
   - src: LICENSE
     dst: /usr/share/licenses/x-svelte/LICENSE
     file_info:
       mode: 0644
+
+scripts:
+  postinstall: packaging/postinstall.sh
 
 rpm:
   group: User Interface/X
