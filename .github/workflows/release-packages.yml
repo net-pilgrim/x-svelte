@@ -81,7 +81,7 @@ jobs:
       - name: Build EGL/GLES3 WebGL2 shim (glibc & musl)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
           for arch in amd64 arm64; do
             if [[ "${arch}" == "amd64" ]]; then
