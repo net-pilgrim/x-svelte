@@ -2,6 +2,8 @@
 
 An in-browser **X11 Release 6/7 display server and Wayland compositor** written in **TypeScript** and **Svelte 5**, paired with a thin **Go** WebSocket multiplexing bridge daemon and a C **EGL/GLES3/Wayland-EGL → WebGL2** offload shim.
 
+![Demo](https://github.com/user-attachments/assets/2caf1203-5a70-4de3-8b37-9baa0a54c450)
+
 X-Svelte runs standard Linux X11 apps (`xterm`, `xeyes`, `xcalc`, `xgc`, `oneko`, Tcl/Tk `wish`), native **Wayland** apps (`foot`, `weston-simple-shm`, `weston-simple-egl`, GTK/Qt/Wine-Wayland), heavier Qt/CEF desktop apps such as **ONLYOFFICE Desktop Editors**, OpenGL 1.x/2.1 (`glxgears` via Indirect GLX → WebGL2) and OpenGL ES 3.0 (`es2gears_x11`, `weston-simple-egl` via `glshim` → WebGL2), and Windows Win32 apps through **Wine 11** (`notepad.exe`, `winemine.exe`, `wordpad.exe`, `winecfg.exe`, `winefile.exe`, `regedit.exe`)—all directly inside a web browser without `Xorg`, `Xvfb`, `Weston`, or server-side video encoding.
 
 > **Note on performance & scope:** X-Svelte has not been formally benchmarked at scale. Because the X11 wire protocol is round-trip sensitive, responsiveness is best on local or low-latency networks and varies depending on the application toolkit.
