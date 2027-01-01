@@ -77,6 +77,8 @@ typedef void         (*__eglMustCastToProperFunctionPointerType)(void);
 #define EGL_WINDOW_BIT                  0x0004
 #define EGL_PBUFFER_BIT                 0x0001
 #define EGL_PIXMAP_BIT                  0x0002
+#define EGL_PLATFORM_WAYLAND_KHR        0x31D8
+#define EGL_PLATFORM_X11_KHR            0x31D5
 
 /* Connection & batch buffer state */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -89,22 +91,25 @@ static EGLint          g_last_err = EGL_SUCCESS;
 static EGLenum         g_bound_api = EGL_OPENGL_ES_API;
 
 typedef struct {
-    uint32_t id;
-    uint32_t x11_win;
-    uint32_t width;
-    uint32_t height;
-    int      is_pbuffer;
+    uint32_t         id;
+    uint32_t         x11_win;
+    XsglWlEglWindow *wl_win;
+    uint32_t         width;
+    uint32_t         height;
+    int              is_pbuffer;
 } XsglSurface;
 
 typedef struct {
     uint32_t id;
 } XsglContext;
 
-static XsglSurface *g_cur_draw = NULL;
-static XsglSurface *g_cur_read = NULL;
-static XsglContext *g_cur_ctx  = NULL;
-static int          g_fake_display = 1;
-static int          g_fake_config  = 1;
+static XsglSurface     *g_cur_draw = NULL;
+static XsglSurface     *g_cur_read = NULL;
+static XsglContext     *g_cur_ctx  = NULL;
+static int              g_fake_display = 1;
+static int              g_fake_wl_display = 2;
+static int              g_fake_config  = 1;
+static XsglWlEglWindow *g_wl_windows = NULL;
 
 static int write_all(int fd, const uint8_t *p, size_t n) {
     while (n > 0) {
@@ -138,6 +143,52 @@ void xsgl_unlock(void) { pthread_mutex_unlock(&g_mu); }
 
 uint32_t xsgl_next_id(void) {
     return __sync_fetch_and_add(&g_next_id, 1);
+}
+
+void xsgl_wl_register(XsglWlEglWindow *win) {
+    if (!win) return;
+    xsgl_lock();
+    win->next = g_wl_windows;
+    g_wl_windows = win;
+    xsgl_unlock();
+}
+
+void xsgl_wl_unregister(XsglWlEglWindow *win) {
+    if (!win) return;
+    xsgl_lock();
+    XsglWlEglWindow **pp = &g_wl_windows;
+    while (*pp) {
+        if (*pp == win) {
+            *pp = win->next;
+            win->next = NULL;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    xsgl_unlock();
+}
+
+static XsglWlEglWindow *xsgl_wl_find_locked(uintptr_t ptr) {
+    for (XsglWlEglWindow *w = g_wl_windows; w; w = w->next) {
+        if ((uintptr_t)w == ptr && w->magic == XSGL_WL_EGL_MAGIC) {
+            return w;
+        }
+    }
+    return NULL;
+}
+
+void xsgl_wl_resize(XsglWlEglWindow *win, int32_t width, int32_t height) {
+    if (!win || width <= 0 || height <= 0) return;
+    xsgl_lock();
+    win->width = width;
+    win->height = height;
+    if (win->egl_surface_id != 0) {
+        xsgl_cmd_begin(XSGL_OP_RESIZE_SURFACE, 12);
+        xsgl_cmd_u32(win->egl_surface_id);
+        xsgl_cmd_u32((uint32_t)width);
+        xsgl_cmd_u32((uint32_t)height);
+    }
+    xsgl_unlock();
 }
 
 int xsgl_ensure_connected(void) {
@@ -273,7 +324,10 @@ EGLDisplay eglGetDisplay(EGLNativeDisplayType display_id) {
 }
 
 EGLDisplay eglGetPlatformDisplay(EGLenum platform, void *native_display, const EGLint *attrib_list) {
-    (void)platform; (void)native_display; (void)attrib_list;
+    (void)native_display; (void)attrib_list;
+    if (platform == EGL_PLATFORM_WAYLAND_KHR) {
+        return (EGLDisplay)&g_fake_wl_display;
+    }
     return (EGLDisplay)&g_fake_display;
 }
 
@@ -309,7 +363,7 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name) {
         case EGL_VERSION:     return "1.5 X-Svelte WebGL2";
         case EGL_CLIENT_APIS: return "OpenGL_ES";
         case EGL_EXTENSIONS:
-            return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_EXT_platform_base EGL_KHR_platform_x11";
+            return "EGL_KHR_create_context EGL_KHR_surfaceless_context EGL_EXT_platform_base EGL_KHR_platform_x11 EGL_KHR_platform_wayland EGL_EXT_platform_wayland";
         default:
             return "";
     }
@@ -363,23 +417,51 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, EGLNativeWin
     XsglSurface *s = (XsglSurface *)calloc(1, sizeof(XsglSurface));
     if (!s) return EGL_NO_SURFACE;
     s->id = xsgl_next_id();
-    s->x11_win = (uint32_t)win;
-    s->width = 0;  /* 0 = use browser X11Window's live dimensions */
-    s->height = 0;
 
     xsgl_lock();
-    xsgl_cmd_begin(XSGL_OP_CREATE_SURFACE, 16);
-    xsgl_cmd_u32(s->id);
-    xsgl_cmd_u32(s->x11_win);
-    xsgl_cmd_u32(s->width);
-    xsgl_cmd_u32(s->height);
+    XsglWlEglWindow *wl = xsgl_wl_find_locked((uintptr_t)win);
+    if (wl) {
+        s->wl_win = wl;
+        s->width = wl->width > 0 ? (uint32_t)wl->width : 0;
+        s->height = wl->height > 0 ? (uint32_t)wl->height : 0;
+        wl->egl_surface_id = s->id;
+        xsgl_cmd_begin(XSGL_OP_CREATE_WL_SURFACE, 20);
+        xsgl_cmd_u32(s->id);
+        xsgl_cmd_u32((uint32_t)getpid());
+        xsgl_cmd_u32(wl->wl_surface_id);
+        xsgl_cmd_u32(s->width);
+        xsgl_cmd_u32(s->height);
+    } else {
+        s->x11_win = (uint32_t)win;
+        s->width = 0;  /* 0 = use browser X11Window's live dimensions */
+        s->height = 0;
+        xsgl_cmd_begin(XSGL_OP_CREATE_SURFACE, 16);
+        xsgl_cmd_u32(s->id);
+        xsgl_cmd_u32(s->x11_win);
+        xsgl_cmd_u32(s->width);
+        xsgl_cmd_u32(s->height);
+    }
     xsgl_unlock();
     return (EGLSurface)s;
 }
 
 EGLSurface eglCreatePlatformWindowSurface(EGLDisplay dpy, EGLConfig config, void *native_window, const EGLint *attrib_list) {
-    EGLNativeWindowType win = native_window ? *(EGLNativeWindowType *)native_window : 0;
+    if (!native_window) {
+        return eglCreateWindowSurface(dpy, config, 0, attrib_list);
+    }
+    /* On Wayland, native_window is directly struct wl_egl_window*, not a pointer-to-handle. */
+    xsgl_lock();
+    XsglWlEglWindow *wl = xsgl_wl_find_locked((uintptr_t)native_window);
+    xsgl_unlock();
+    if (wl || dpy == (EGLDisplay)&g_fake_wl_display) {
+        return eglCreateWindowSurface(dpy, config, (EGLNativeWindowType)(uintptr_t)native_window, attrib_list);
+    }
+    EGLNativeWindowType win = *(EGLNativeWindowType *)native_window;
     return eglCreateWindowSurface(dpy, config, win, attrib_list);
+}
+
+EGLSurface eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy, EGLConfig config, void *native_window, const EGLint *attrib_list) {
+    return eglCreatePlatformWindowSurface(dpy, config, native_window, attrib_list);
 }
 
 EGLSurface eglCreatePixmapSurface(EGLDisplay dpy, EGLConfig config, EGLNativePixmapType pixmap, const EGLint *attrib_list) {
@@ -389,6 +471,10 @@ EGLSurface eglCreatePixmapSurface(EGLDisplay dpy, EGLConfig config, EGLNativePix
 EGLSurface eglCreatePlatformPixmapSurface(EGLDisplay dpy, EGLConfig config, void *native_pixmap, const EGLint *attrib_list) {
     EGLNativePixmapType pm = native_pixmap ? *(EGLNativePixmapType *)native_pixmap : 0;
     return eglCreatePixmapSurface(dpy, config, pm, attrib_list);
+}
+
+EGLSurface eglCreatePlatformPixmapSurfaceEXT(EGLDisplay dpy, EGLConfig config, void *native_pixmap, const EGLint *attrib_list) {
+    return eglCreatePlatformPixmapSurface(dpy, config, native_pixmap, attrib_list);
 }
 
 EGLBoolean eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surface, EGLint attribute, EGLint value) {
@@ -443,6 +529,9 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
     XsglSurface *s = (XsglSurface *)surface;
     if (!s) return EGL_FALSE;
     xsgl_lock();
+    if (s->wl_win && s->wl_win->egl_surface_id == s->id) {
+        s->wl_win->egl_surface_id = 0;
+    }
     xsgl_cmd_begin(XSGL_OP_DESTROY_SURFACE, 4);
     xsgl_cmd_u32(s->id);
     if (g_cur_draw == s) g_cur_draw = NULL;
@@ -539,6 +628,12 @@ EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     XsglSurface *s = (XsglSurface *)surface;
     if (!s) { g_last_err = EGL_BAD_SURFACE; return EGL_FALSE; }
     xsgl_lock();
+    if (s->wl_win) {
+        if (s->wl_win->width > 0) s->width = (uint32_t)s->wl_win->width;
+        if (s->wl_win->height > 0) s->height = (uint32_t)s->wl_win->height;
+        s->wl_win->attached_width = (int32_t)s->width;
+        s->wl_win->attached_height = (int32_t)s->height;
+    }
     uint32_t req = xsgl_next_id();
     xsgl_cmd_begin(XSGL_OP_SWAP_BUFFERS, 16);
     xsgl_cmd_u32(s->id);

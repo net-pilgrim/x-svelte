@@ -163,3 +163,60 @@ func TestGLHubRejectsForeignSession(t *testing.T) {
 		t.Fatalf("expected 403 for foreign session, got %d", rec.Code)
 	}
 }
+
+func TestGLHubZstdCompression(t *testing.T) {
+	hub := newGLHub(func(*http.Request) bool { return true }, func(string) bool { return true })
+	sockPath := filepath.Join(t.TempDir(), "gl-zstd.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go hub.RunUnix(ctx, sockPath)
+
+	srv := httptest.NewServer(http.HandlerFunc(hub.HandleWS))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "?compress=zstd"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer ws.Close()
+
+	var unixConn net.Conn
+	for i := 0; i < 40; i++ {
+		unixConn, err = net.Dial("unix", sockPath)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("unix dial failed: %v", err)
+	}
+	defer unixConn.Close()
+
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, openMsg, err := ws.ReadMessage()
+	if err != nil || len(openMsg) != 5 || openMsg[0] != glMsgOpen {
+		t.Fatalf("expected GL_MSG_OPEN, got err=%v msg=%x", err, openMsg)
+	}
+
+	// Send a large compressible GL texture-like batch -> must arrive wrapped in MsgZstd
+	bigArg := bytes.Repeat([]byte{0x41, 0x42, 0x43, 0x44}, 1024)
+	batch := buildTestGLCmd(0x0075, bigArg)
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(len(batch)))
+	if _, err := unixConn.Write(append(hdr[:], batch...)); err != nil {
+		t.Fatalf("write batch: %v", err)
+	}
+	_, msg, err := ws.ReadMessage()
+	if err != nil {
+		t.Fatalf("read zstd gl frame: %v", err)
+	}
+	if len(msg) < 2 || msg[0] != MsgZstd || len(msg) >= len(batch) {
+		t.Fatalf("expected compressed MsgZstd frame smaller than %d bytes, got first=%d len=%d", len(batch), msg[0], len(msg))
+	}
+	dec, err := decodeZstd(msg[1:])
+	if err != nil || dec[0] != glMsgCmd || !bytes.Equal(dec[5:], batch) {
+		t.Fatalf("decoded zstd GL frame mismatch: err=%v", err)
+	}
+}

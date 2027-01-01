@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,9 @@ const (
 	glBrowserQueueDepth = 64
 	glMaxFramesInFlight = 2
 	glSwapAckTimeout    = 100 * time.Millisecond
+	glSwapMinInterval   = 16 * time.Millisecond
+	// Skip zstd on tiny per-frame draw batches; compress textures, buffers & shaders >= 1 KB.
+	glZstdMinBytes = 1024
 )
 
 type glUnixClient struct {
@@ -49,17 +53,23 @@ func (c *glUnixClient) writeReply(payload []byte) error {
 	return err
 }
 
+type glBrowserTarget struct {
+	ch      chan []byte
+	useZstd bool
+}
+
 // GLHub multiplexes container EGL/GLES3 Unix socket streams onto /ws/gl
 // so apps execute WebGL2 commands directly on the user's browser GPU.
 type GLHub struct {
 	upgrader     websocket.Upgrader
+	zstdUpgrader websocket.Upgrader
 	allowSession func(sessionID string) bool
 
 	nextID atomic.Uint32
 
 	mu       sync.RWMutex
 	clients  map[uint32]*glUnixClient
-	browsers map[chan []byte]struct{}
+	browsers map[*glBrowserTarget]struct{}
 }
 
 func newGLHub(checkOriginFn func(*http.Request) bool, allowSession func(string) bool) *GLHub {
@@ -74,9 +84,13 @@ func newGLHub(checkOriginFn func(*http.Request) bool, allowSession func(string) 
 			CheckOrigin:       checkOriginFn,
 			EnableCompression: false,
 		},
+		zstdUpgrader: websocket.Upgrader{
+			CheckOrigin:       checkOriginFn,
+			EnableCompression: false,
+		},
 		allowSession: allowSession,
 		clients:      make(map[uint32]*glUnixClient),
-		browsers:     make(map[chan []byte]struct{}),
+		browsers:     make(map[*glBrowserTarget]struct{}),
 	}
 }
 
@@ -117,9 +131,9 @@ func (g *GLHub) sendToBrowsers(frame []byte) bool {
 		g.mu.RUnlock()
 		return false
 	}
-	for ch := range g.browsers {
+	for t := range g.browsers {
 		select {
-		case ch <- frame:
+		case t.ch <- frame:
 		default:
 		}
 	}
@@ -154,6 +168,7 @@ func (g *GLHub) handleUnixConn(conn net.Conn) {
 	}()
 
 	var lenBuf [4]byte
+	var lastSwapAt time.Time
 
 	for {
 		if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
@@ -170,12 +185,17 @@ func (g *GLHub) handleUnixConn(conn net.Conn) {
 
 		hasSwap, swapReqID, syncReqs := inspectGLBatch(batch)
 		if hasSwap {
-			// Browser-driven vsync backpressure: wait for a free in-flight slot
-			// (bounded by timeout so backgrounded tabs never deadlock the app).
+			// Browser-driven vsync backpressure + 60 Hz cap so high-refresh tabs don't over-drive container CPU.
 			select {
 			case <-client.swapAck:
 			case <-time.After(glSwapAckTimeout):
 			}
+			if !lastSwapAt.IsZero() {
+				if wait := glSwapMinInterval - time.Since(lastSwapAt); wait > 0 {
+					time.Sleep(wait)
+				}
+			}
+			lastSwapAt = time.Now()
 		}
 
 		delivered := g.sendToBrowsers(encodeGLFrame(glMsgCmd, id, batch))
@@ -247,27 +267,35 @@ func (g *GLHub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	useZstd := strings.EqualFold(r.URL.Query().Get("compress"), "zstd")
 	var respHeader http.Header
 	if selectedProto != "" {
 		respHeader = http.Header{"Sec-WebSocket-Protocol": []string{selectedProto}}
 	}
-	ws, err := g.upgrader.Upgrade(w, r, respHeader)
+	up := g.upgrader
+	if useZstd {
+		up = g.zstdUpgrader
+	}
+	ws, err := up.Upgrade(w, r, respHeader)
 	if err != nil {
 		log.Printf("[GL] WS upgrade error: %v", err)
 		return
 	}
 	defer ws.Close()
 
-	ch := make(chan []byte, glBrowserQueueDepth)
+	target := &glBrowserTarget{
+		ch:      make(chan []byte, glBrowserQueueDepth),
+		useZstd: useZstd,
+	}
 	g.mu.Lock()
-	g.browsers[ch] = struct{}{}
+	g.browsers[target] = struct{}{}
 	g.mu.Unlock()
 
 	defer func() {
 		g.mu.Lock()
-		delete(g.browsers, ch)
+		delete(g.browsers, target)
 		g.mu.Unlock()
-		close(ch)
+		close(target.ch)
 	}()
 
 	done := make(chan struct{})
@@ -283,7 +311,17 @@ func (g *GLHub) HandleWS(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
-			if msgType != websocket.BinaryMessage || len(data) < 5 {
+			if msgType != websocket.BinaryMessage || len(data) < 2 {
+				continue
+			}
+			if data[0] == MsgZstd {
+				decoded, err := decodeZstd(data[1:])
+				if err != nil {
+					continue
+				}
+				data = decoded
+			}
+			if len(data) < 5 {
 				continue
 			}
 			connID := binary.LittleEndian.Uint32(data[1:5])
@@ -318,12 +356,12 @@ func (g *GLHub) HandleWS(w http.ResponseWriter, r *http.Request) {
 			if err := ws.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
-		case frame, ok := <-ch:
+		case frame, ok := <-target.ch:
 			if !ok {
 				return
 			}
 			_ = ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
-			if err := ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			if err := writeWSFrame(ws, target.useZstd && len(frame) >= glZstdMinBytes, frame); err != nil {
 				return
 			}
 		}

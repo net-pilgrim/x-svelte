@@ -47,6 +47,16 @@
     void server.windows;
     return win.title;
   });
+  let isMinimized = $derived.by(() => {
+    void server.geomSeq;
+    void server.windows;
+    return Boolean(win.minimized);
+  });
+  let isMaximized = $derived.by(() => {
+    void server.geomSeq;
+    void server.windows;
+    return Boolean(win.maximized);
+  });
 
   $effect(() => {
     const _ = server.geomSeq;
@@ -110,14 +120,17 @@
   function toggleMaximize() {
     server.focusWindow(win.id);
     if (win.maximized) {
+      win.maximized = false;
       if (win.prevBounds) {
         posX = win.prevBounds.x;
         posY = win.prevBounds.y;
         winWidth = win.prevBounds.width;
         winHeight = win.prevBounds.height;
         server.resizeWindow(win.id, win.prevBounds.width, win.prevBounds.height, win.prevBounds.x, win.prevBounds.y);
+      } else {
+        server.windows = new Map(server.windows);
+        server.notifyGeomChange();
       }
-      win.maximized = false;
     } else {
       win.prevBounds = { x: posX, y: posY, width: winWidth, height: winHeight };
       const wsW = Math.round(server.workspaceRect?.width ?? Math.max(200, window.innerWidth - 58));
@@ -128,13 +141,18 @@
       const targetH = Math.max(120, wsH - TITLEBAR_HEIGHT);
       winWidth = targetW;
       winHeight = targetH;
-      server.resizeWindow(win.id, targetW, targetH, posX, posY);
       win.maximized = true;
+      server.resizeWindow(win.id, targetW, targetH, posX, posY);
     }
   }
 
   function toggleMinimize() {
     win.minimized = !win.minimized;
+    if (win.minimized && server.activeWindowId === win.id) {
+      server.activeWindowId = null;
+    }
+    server.windows = new Map(server.windows);
+    server.notifyGeomChange();
   }
 
   function handleResizePointerDown(e: PointerEvent, dir: string) {
@@ -235,8 +253,8 @@
   class="x11-window"
   class:active={isActive}
   class:dragging={isDragging}
-  class:minimized={win.minimized}
-  class:maximized={win.maximized}
+  class:minimized={isMinimized}
+  class:maximized={isMaximized}
   class:override-redirect={win.overrideRedirect}
   class:shaped={win.shaped}
   style:left="{posX}px"
@@ -269,12 +287,13 @@
         <span class="x11-icon">⬢</span>
         <span class="window-title" title={winTitle}>{winTitle}</span>
       </div>
-      <div class="window-controls">
-        <button class="btn-ctrl btn-min" onclick={toggleMinimize} title="Minimize" aria-label="Minimize">─</button>
-        <button class="btn-ctrl btn-max" onclick={toggleMaximize} title="Maximize" aria-label="Maximize">
-          {win.maximized ? '❐' : '□'}
+      <div class="window-controls" role="group" aria-label="Window controls" onpointerdown={(e) => e.stopPropagation()}>
+        <button type="button" class="btn-ctrl btn-min" onclick={toggleMinimize} title="Minimize" aria-label="Minimize">─</button>
+        <button type="button" class="btn-ctrl btn-max" onclick={toggleMaximize} title="Maximize" aria-label="Maximize">
+          {isMaximized ? '❐' : '□'}
         </button>
         <button
+          type="button"
           class="btn-ctrl btn-close"
           onclick={() => server.sendDeleteWindow(win.id)}
           title="Close Window"
@@ -318,7 +337,7 @@
   </div>
 
   <!-- 8-way Resize handles -->
-  {#if !win.maximized && !win.overrideRedirect}
+  {#if !isMaximized && !win.overrideRedirect}
     <div class="resizer n" role="presentation" onpointerdown={(e) => handleResizePointerDown(e, 'n')}></div>
     <div class="resizer s" role="presentation" onpointerdown={(e) => handleResizePointerDown(e, 's')}></div>
     <div class="resizer e" role="presentation" onpointerdown={(e) => handleResizePointerDown(e, 'e')}></div>
@@ -426,6 +445,8 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    position: relative;
+    z-index: 20;
   }
 
   .btn-ctrl {

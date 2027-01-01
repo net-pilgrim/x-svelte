@@ -21,6 +21,7 @@ enum {
     XSGL_OP_MAKE_CURRENT         = 0x0004,
     XSGL_OP_SWAP_BUFFERS         = 0x0005,
     XSGL_OP_DESTROY_CONTEXT      = 0x0006,
+    XSGL_OP_CREATE_WL_SURFACE    = 0x0007,
 
     /* Core state & viewport */
     XSGL_OP_VIEWPORT             = 0x0010,
@@ -138,18 +139,35 @@ enum {
     XSGL_OP_GET_STRING           = 0x00fc,
 };
 
-/* Internal transport API exported by libEGL.so.1 for libGLESv2.so.2 */
-void     xsgl_lock(void);
-void     xsgl_unlock(void);
-int      xsgl_ensure_connected(void);
-void     xsgl_cmd_begin(uint16_t op, uint32_t arg_len);
-void     xsgl_cmd_write(const void *data, size_t len);
-void     xsgl_cmd_u8(uint8_t v);
-void     xsgl_cmd_u32(uint32_t v);
-void     xsgl_cmd_i32(int32_t v);
-void     xsgl_cmd_f32(float v);
-int      xsgl_flush_locked(void);
-uint32_t xsgl_next_id(void);
-int      xsgl_sync_reply_locked(uint32_t req_id, uint8_t **out_buf, uint32_t *out_len);
+#define XSGL_WL_EGL_MAGIC 0x5853574Cu
+
+typedef struct XsglWlEglWindow {
+    uint32_t                magic;
+    void                   *wl_surface;
+    uint32_t                wl_surface_id;
+    int32_t                 width;
+    int32_t                 height;
+    int32_t                 attached_width;
+    int32_t                 attached_height;
+    uint32_t                egl_surface_id;
+    struct XsglWlEglWindow *next;
+} XsglWlEglWindow;
+
+/* Internal transport API exported by libEGL.so.1 for libGLESv2.so.2 & libwayland-egl.so.1 */
+void             xsgl_lock(void);
+void             xsgl_unlock(void);
+int              xsgl_ensure_connected(void);
+void             xsgl_cmd_begin(uint16_t op, uint32_t arg_len);
+void             xsgl_cmd_write(const void *data, size_t len);
+void             xsgl_cmd_u8(uint8_t v);
+void             xsgl_cmd_u32(uint32_t v);
+void             xsgl_cmd_i32(int32_t v);
+void             xsgl_cmd_f32(float v);
+int              xsgl_flush_locked(void);
+uint32_t         xsgl_next_id(void);
+int              xsgl_sync_reply_locked(uint32_t req_id, uint8_t **out_buf, uint32_t *out_len);
+void             xsgl_wl_register(XsglWlEglWindow *win);
+void             xsgl_wl_unregister(XsglWlEglWindow *win);
+void             xsgl_wl_resize(XsglWlEglWindow *win, int32_t width, int32_t height);
 
 #endif /* X_SVELTE_GL_PROTOCOL_H */

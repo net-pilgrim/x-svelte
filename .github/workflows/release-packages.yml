@@ -93,8 +93,8 @@ jobs:
             fi
             mkdir -p "dist/glshim-glibc-${arch}"
             make -C server/glshim clean all CC="${cc}"
-            install -m 0755 server/glshim/libEGL.so.1 server/glshim/libGLESv2.so.2 "dist/glshim-glibc-${arch}/"
-            for so in libEGL.so.1 libGLESv2.so.2; do
+            install -m 0755 server/glshim/libEGL.so.1 server/glshim/libGLESv2.so.2 server/glshim/libwayland-egl.so.1 "dist/glshim-glibc-${arch}/"
+            for so in libEGL.so.1 libGLESv2.so.2 libwayland-egl.so.1; do
               file "dist/glshim-glibc-${arch}/${so}" | grep -q "${elf_arch}"
               readelf -d "dist/glshim-glibc-${arch}/${so}" | grep -q "libc\.so\.6"
             done
@@ -115,9 +115,9 @@ jobs:
                 apk add --no-cache gcc musl-dev make >/dev/null
                 cp -a /src /tmp/glshim
                 make -C /tmp/glshim clean all
-                install -m 0755 /tmp/glshim/libEGL.so.1 /tmp/glshim/libGLESv2.so.2 /out/
+                install -m 0755 /tmp/glshim/libEGL.so.1 /tmp/glshim/libGLESv2.so.2 /tmp/glshim/libwayland-egl.so.1 /out/
               '
-            for so in libEGL.so.1 libGLESv2.so.2; do
+            for so in libEGL.so.1 libGLESv2.so.2 libwayland-egl.so.1; do
               file "dist/glshim-musl-${arch}/${so}" | grep -q "${elf_arch}"
               readelf -d "dist/glshim-musl-${arch}/${so}" | grep -q "libc\.musl-"
             done
@@ -157,6 +157,8 @@ jobs:
             grep -q "/usr/lib/x-svelte/gl/libEGL.so -> libEGL.so.1" <<< "${files}"
             grep -q "/usr/lib/x-svelte/gl/libGLESv2.so.2" <<< "${files}"
             grep -q "/usr/lib/x-svelte/gl/libGLESv2.so -> libGLESv2.so.2" <<< "${files}"
+            grep -q "/usr/lib/x-svelte/gl/libwayland-egl.so.1" <<< "${files}"
+            grep -q "/usr/lib/x-svelte/gl/libwayland-egl.so -> libwayland-egl.so.1" <<< "${files}"
             grep -q "/usr/share/x-svelte/dist/index.html" <<< "${files}"
             grep -q "/usr/share/x-svelte/dist/assets/" <<< "${files}"
             grep -q "/usr/lib/systemd/user/x-svelte.service" <<< "${files}"
@@ -172,6 +174,8 @@ jobs:
             grep -q "^/usr/lib/x-svelte/gl/libEGL.so$" <<< "${files}"
             grep -q "^/usr/lib/x-svelte/gl/libGLESv2.so.2$" <<< "${files}"
             grep -q "^/usr/lib/x-svelte/gl/libGLESv2.so$" <<< "${files}"
+            grep -q "^/usr/lib/x-svelte/gl/libwayland-egl.so.1$" <<< "${files}"
+            grep -q "^/usr/lib/x-svelte/gl/libwayland-egl.so$" <<< "${files}"
             grep -q "^/usr/share/x-svelte/dist/index.html$" <<< "${files}"
             grep -q "/usr/share/x-svelte/dist/assets/" <<< "${files}"
             grep -q "^/usr/lib/systemd/user/x-svelte.service$" <<< "${files}"
@@ -187,6 +191,8 @@ jobs:
             grep -q "usr/lib/x-svelte/gl/libEGL.so$" <<< "${files}"
             grep -q "usr/lib/x-svelte/gl/libGLESv2.so.2$" <<< "${files}"
             grep -q "usr/lib/x-svelte/gl/libGLESv2.so$" <<< "${files}"
+            grep -q "usr/lib/x-svelte/gl/libwayland-egl.so.1$" <<< "${files}"
+            grep -q "usr/lib/x-svelte/gl/libwayland-egl.so$" <<< "${files}"
             grep -q "usr/share/x-svelte/dist/index.html$" <<< "${files}"
             grep -q "usr/share/x-svelte/dist/assets/" <<< "${files}"
             grep -q "etc/init.d/x-svelte$" <<< "${files}"

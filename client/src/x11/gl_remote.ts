@@ -2,6 +2,7 @@
 // Receives packed binary command batches from server/glshim via Go GLHub, executes 1:1 on
 // the browser's WebGL2 GPU, and blits swapped surfaces directly onto the target X11Window.
 
+import { decompress as zstdDecompress } from 'fzstd';
 import type { X11Window } from './types';
 
 export const GL_MSG_OPEN = 0x01;
@@ -9,6 +10,7 @@ export const GL_MSG_CLOSE = 0x02;
 export const GL_MSG_CMD = 0x03;
 export const GL_MSG_REPLY = 0x04;
 export const GL_MSG_SWAP_ACK = 0x05;
+export const GL_MSG_ZSTD = 0x09;
 
 export const XSGL_OP = {
   CREATE_SURFACE: 0x0001,
@@ -17,6 +19,7 @@ export const XSGL_OP = {
   MAKE_CURRENT: 0x0004,
   SWAP_BUFFERS: 0x0005,
   DESTROY_CONTEXT: 0x0006,
+  CREATE_WL_SURFACE: 0x0007,
 
   VIEWPORT: 0x0010,
   SCISSOR: 0x0011,
@@ -150,11 +153,14 @@ export function deriveGlWsUrl(x11WsUrl: string): string {
 interface RemoteSurface {
   id: number;
   x11WinId: number;
+  wlPid?: number;
+  wlSurfaceId?: number;
   width: number;
   height: number;
 }
 
 export type WindowLookup = (x11WinId: number) => X11Window | undefined;
+export type WaylandWindowLookup = (pid: number, wlSurfaceId: number) => X11Window | undefined;
 export type ReplySender = (frame: Uint8Array<ArrayBuffer>) => void;
 
 function buildSwapAckFrame(connId: number): Uint8Array<ArrayBuffer> {
@@ -263,6 +269,7 @@ export class RemoteGLSession {
     private readonly getWindow: WindowLookup,
     private readonly sendReply: ReplySender,
     mockGl?: WebGL2RenderingContext | null,
+    private readonly getWaylandWindow?: WaylandWindowLookup,
   ) {
     this.connId = connId;
     if (mockGl !== undefined) {
@@ -410,10 +417,20 @@ export class RemoteGLSession {
     }
   }
 
+  private resolveSurfaceWindow(s: RemoteSurface): X11Window | undefined {
+    if (s.wlSurfaceId && this.getWaylandWindow) {
+      return this.getWaylandWindow(s.wlPid ?? 0, s.wlSurfaceId);
+    }
+    if (s.x11WinId) {
+      return this.getWindow(s.x11WinId);
+    }
+    return undefined;
+  }
+
   private syncCurrentSurface() {
     const s = this.surfaces.get(this.currentDrawSurfaceId);
-    if (!s || !s.x11WinId) return;
-    const win = this.getWindow(s.x11WinId);
+    if (!s) return;
+    const win = this.resolveSurfaceWindow(s);
     if (!win) return;
     this.attachToWindow(win);
     this.ensureSize(s.width || win.width, s.height || win.height);
@@ -444,8 +461,18 @@ export class RemoteGLSession {
       // --- Lifecycle / EGL ---
       case XSGL_OP.CREATE_SURFACE: {
         const id = u32(0), x11WinId = u32(4), width = u32(8), height = u32(12);
-        this.surfaces.set(id, { id, x11WinId, width, height });
-        const win = x11WinId ? this.getWindow(x11WinId) : undefined;
+        const s: RemoteSurface = { id, x11WinId, width, height };
+        this.surfaces.set(id, s);
+        const win = this.resolveSurfaceWindow(s);
+        if (win) this.attachToWindow(win);
+        this.ensureSize(width || win?.width || 640, height || win?.height || 480);
+        return;
+      }
+      case XSGL_OP.CREATE_WL_SURFACE: {
+        const id = u32(0), wlPid = u32(4), wlSurfaceId = u32(8), width = u32(12), height = u32(16);
+        const s: RemoteSurface = { id, x11WinId: 0, wlPid, wlSurfaceId, width, height };
+        this.surfaces.set(id, s);
+        const win = this.resolveSurfaceWindow(s);
         if (win) this.attachToWindow(win);
         this.ensureSize(width || win?.width || 640, height || win?.height || 480);
         return;
@@ -462,7 +489,8 @@ export class RemoteGLSession {
       case XSGL_OP.DESTROY_SURFACE: {
         const id = u32(0);
         const s = this.surfaces.get(id);
-        if (s && s.x11WinId && s.x11WinId === this.mountedWinId && this.canvas?.parentElement) {
+        const targetWinId = s ? (this.resolveSurfaceWindow(s)?.id ?? s.x11WinId) : 0;
+        if (targetWinId && targetWinId === this.mountedWinId && this.canvas?.parentElement) {
           this.canvas.remove();
           this.mountedWinId = 0;
         }
@@ -473,7 +501,7 @@ export class RemoteGLSession {
         this.currentDrawSurfaceId = u32(0);
         const s = this.surfaces.get(this.currentDrawSurfaceId);
         if (s) {
-          const win = s.x11WinId ? this.getWindow(s.x11WinId) : undefined;
+          const win = this.resolveSurfaceWindow(s);
           if (win) this.attachToWindow(win);
           this.ensureSize(s.width || win?.width || 640, s.height || win?.height || 480);
         }
@@ -482,8 +510,8 @@ export class RemoteGLSession {
       case XSGL_OP.SWAP_BUFFERS: {
         const surfId = u32(0);
         const s = this.surfaces.get(surfId) || this.surfaces.get(this.currentDrawSurfaceId);
-        if (s && s.x11WinId) {
-          const win = this.getWindow(s.x11WinId);
+        if (s) {
+          const win = this.resolveSurfaceWindow(s);
           if (win) this.attachToWindow(win);
         }
         this.sendReply(buildSwapAckFrame(this.connId));
@@ -995,23 +1023,32 @@ export class RemoteGLManager {
     private readonly getWindow: WindowLookup,
     private readonly sendReply: ReplySender,
     private readonly mockGl?: WebGL2RenderingContext | null,
+    private readonly getWaylandWindow?: WaylandWindowLookup,
   ) {}
 
-  public handleFrame(frame: Uint8Array) {
+  public handleFrame(raw: Uint8Array) {
+    let frame = raw;
+    if (frame.byteLength > 1 && frame[0] === GL_MSG_ZSTD) {
+      try {
+        frame = zstdDecompress(frame.subarray(1));
+      } catch {
+        return;
+      }
+    }
     if (frame.byteLength < 5) return;
     const msgType = frame[0];
     const connId = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(1, true);
 
     if (msgType === GL_MSG_OPEN) {
       this.sessions.get(connId)?.destroy();
-      this.sessions.set(connId, new RemoteGLSession(connId, this.getWindow, this.sendReply, this.mockGl));
+      this.sessions.set(connId, new RemoteGLSession(connId, this.getWindow, this.sendReply, this.mockGl, this.getWaylandWindow));
     } else if (msgType === GL_MSG_CLOSE) {
       this.sessions.get(connId)?.destroy();
       this.sessions.delete(connId);
     } else if (msgType === GL_MSG_CMD) {
       let s = this.sessions.get(connId);
       if (!s) {
-        s = new RemoteGLSession(connId, this.getWindow, this.sendReply, this.mockGl);
+        s = new RemoteGLSession(connId, this.getWindow, this.sendReply, this.mockGl, this.getWaylandWindow);
         this.sessions.set(connId, s);
       }
       s.enqueueBatch(frame.subarray(5));
@@ -1036,12 +1073,25 @@ export class RemoteGLClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private manager: RemoteGLManager;
 
-  constructor(getWindow: WindowLookup) {
-    this.manager = new RemoteGLManager(getWindow, (reply) => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(reply);
-      }
-    });
+  private onTraffic?: (rxBytes: number, txBytes: number) => void;
+
+  constructor(
+    getWindow: WindowLookup,
+    getWaylandWindow?: WaylandWindowLookup,
+    onTraffic?: (rxBytes: number, txBytes: number) => void,
+  ) {
+    this.onTraffic = onTraffic;
+    this.manager = new RemoteGLManager(
+      getWindow,
+      (reply) => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(reply);
+          this.onTraffic?.(0, reply.byteLength);
+        }
+      },
+      undefined,
+      getWaylandWindow,
+    );
   }
 
   public connect(wsUrl: string, sessionId = '') {
@@ -1059,13 +1109,15 @@ export class RemoteGLClient {
   private openSocket() {
     if (!this.wantConnected || !this.url) return;
     try {
+      const targetUrl = this.url.includes('?') ? this.url : `${this.url}?compress=zstd`;
       const protocols = this.sessionId ? [`${WS_SESSION_PROTOCOL_PREFIX}${this.sessionId}`] : undefined;
-      const ws = protocols ? new WebSocket(this.url, protocols) : new WebSocket(this.url);
+      const ws = protocols ? new WebSocket(targetUrl, protocols) : new WebSocket(targetUrl);
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
 
       ws.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
+          this.onTraffic?.(ev.data.byteLength, 0);
           this.manager.handleFrame(new Uint8Array(ev.data));
         }
       };

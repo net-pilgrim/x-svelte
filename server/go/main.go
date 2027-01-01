@@ -98,6 +98,7 @@ type BridgeConfig struct {
 	AllowedOrigins []string
 	AudioRate      int
 	AudioChannels  int
+	WaylandSocket  string
 }
 
 type BridgeApp struct {
@@ -105,6 +106,7 @@ type BridgeApp struct {
 	hub          *Hub
 	audio        *AudioHub
 	gl           *GLHub
+	wl           *WaylandHub
 	printers     *printStore
 	wsUpgrader   websocket.Upgrader
 	zstdUpgrader websocket.Upgrader
@@ -126,6 +128,7 @@ func newBridgeApp(cfg BridgeConfig) *BridgeApp {
 		hub:          h,
 		audio:        newAudioHub(cfg.AudioRate, cfg.AudioChannels, originCheck, h.allowsSession),
 		gl:           newGLHub(originCheck, h.allowsSession),
+		wl:           newWaylandHub(originCheck, h.allowsSession),
 		printers:     printers,
 		wsUpgrader:   websocket.Upgrader{CheckOrigin: originCheck, EnableCompression: true},
 		zstdUpgrader: websocket.Upgrader{CheckOrigin: originCheck, EnableCompression: false},
@@ -254,14 +257,19 @@ var zstdEncoder *zstd.Encoder
 
 func init() {
 	var err error
-	zstdEncoder, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	zstdEncoder, err = zstd.NewWriter(
+		nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(2),
+		zstd.WithWindowSize(128*1024),
+	)
 	if err != nil {
 		panic(fmt.Sprintf("zstd encoder init: %v", err))
 	}
 }
 
 func encodeZstdFrame(data []byte) []byte {
-	if len(data) < zstdMinBytes {
+	if len(data) < zstdMinBytes || data[0] == MsgImageBlit {
 		return data
 	}
 	dst := make([]byte, 1, 1+len(data)/2)
@@ -831,9 +839,13 @@ func (app *BridgeApp) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		"winefile":     {"wine", "winefile.exe"},
 		"glxgears":     {"glxgears"},
 		"glxinfo":      {"xterm", "-title", "GLX Info", "-hold", "-e", "glxinfo"},
-		"es2gears":     {"es2gears_x11"},
-		"es2info":      {"xterm", "-title", "ES2 Info", "-hold", "-e", "es2_info"},
-		"onlyoffice":   {"onlyoffice-desktopeditors", "--no-sandbox", "--disable-gpu", "--disable-gpu-compositing", "--disable-dev-shm-usage"},
+		"es2gears":             {"es2gears_x11"},
+		"es2info":              {"xterm", "-title", "ES2 Info", "-hold", "-e", "es2_info"},
+		"foot":                 {"foot"},
+		"weston-simple-shm":    {"weston-simple-shm"},
+		"weston-simple-egl":    {"weston-simple-egl"},
+		"wine_wayland_notepad": {"wine", "notepad.exe"},
+		"onlyoffice":           {"onlyoffice-desktopeditors", "--no-sandbox", "--disable-gpu", "--disable-gpu-compositing", "--disable-dev-shm-usage"},
 	}
 
 	args, ok := allowed[appName]
@@ -860,6 +872,15 @@ func (app *BridgeApp) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("DISPLAY=:%d", displayNum),
 		"WINEDEBUG=-all",
 	)
+	if app.cfg.WaylandSocket != "" {
+		cmdEnv = append(cmdEnv,
+			"XDG_RUNTIME_DIR="+filepath.Dir(app.cfg.WaylandSocket),
+			"WAYLAND_DISPLAY="+filepath.Base(app.cfg.WaylandSocket),
+		)
+	}
+	if appName == "wine_wayland_notepad" {
+		cmdEnv = append(cmdEnv, "DISPLAY=")
+	}
 	if ippPort > 0 {
 		cmdEnv = append(cmdEnv, fmt.Sprintf("CUPS_SERVER=127.0.0.1:%d", ippPort))
 	}
@@ -995,6 +1016,7 @@ func (app *BridgeApp) handleKillAll(w http.ResponseWriter, r *http.Request) {
 	for _, id := range clientIDs {
 		app.hub.unregisterX11Client(id)
 	}
+	app.wl.CloseAllClients()
 	app.hub.mu.Lock()
 	app.hub.resetSessionLocked(len(app.hub.browserConns) > 0)
 	app.hub.mu.Unlock()
@@ -1007,8 +1029,8 @@ func (app *BridgeApp) handleStatus(w http.ResponseWriter, r *http.Request) {
 	app.hub.mu.RLock()
 	defer app.hub.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"display":":%d","browsers":%d,"x11_clients":%d,"checkpoint_seq":%d,"wal_bytes":%d}`+"\n",
-		app.cfg.DisplayNum, len(app.hub.browserConns), len(app.hub.x11Clients), app.hub.checkpointSeq, app.hub.walBytes)
+	fmt.Fprintf(w, `{"display":":%d","browsers":%d,"x11_clients":%d,"wayland_clients":%d,"checkpoint_seq":%d,"wal_bytes":%d}`+"\n",
+		app.cfg.DisplayNum, len(app.hub.browserConns), len(app.hub.x11Clients), app.wl.ClientCount(), app.hub.checkpointSeq, app.hub.walBytes)
 }
 
 func (app *BridgeApp) Handler() http.Handler {
@@ -1016,6 +1038,7 @@ func (app *BridgeApp) Handler() http.Handler {
 	mux.HandleFunc("/ws", app.handleWS)
 	mux.HandleFunc("/ws/audio", app.audio.HandleWS)
 	mux.HandleFunc("/ws/gl", app.gl.HandleWS)
+	mux.HandleFunc("/ws/wayland", app.wl.HandleWS)
 	mux.HandleFunc("/api/session", app.handleSession)
 	mux.HandleFunc("/api/launch", app.handleLaunch)
 	mux.HandleFunc("/api/kill-all", app.handleKillAll)
@@ -1368,6 +1391,15 @@ func main() {
 		defaultGLSocket = "/tmp/x-svelte-gl.sock"
 	}
 	glSocketFlag := flag.String("gl-socket", defaultGLSocket, "UNIX socket path for EGL/GLES3 browser WebGL2 offload (empty to disable)")
+	defaultWaylandSocket := os.Getenv("X_SVELTE_WAYLAND_SOCKET")
+	if defaultWaylandSocket == "" {
+		xdgRuntime := os.Getenv("XDG_RUNTIME_DIR")
+		if xdgRuntime == "" {
+			xdgRuntime = fmt.Sprintf("/tmp/xdg-runtime-%d", os.Getuid())
+		}
+		defaultWaylandSocket = filepath.Join(xdgRuntime, "wayland-0")
+	}
+	waylandSocketFlag := flag.String("wayland-socket", defaultWaylandSocket, "UNIX socket path for Wayland compositor bridge (empty to disable)")
 	flag.Parse()
 
 	filesRoot, err := resolveFilesRoot(*filesDirFlag)
@@ -1391,6 +1423,7 @@ func main() {
 		AllowedOrigins: allowedOrigins,
 		AudioRate:      *audioRateFlag,
 		AudioChannels:  *audioChannelsFlag,
+		WaylandSocket:  *waylandSocketFlag,
 	})
 
 	// Ensure /opt/wine-devel/bin, /usr/games, and local paths are in process PATH for exec.LookPath
@@ -1475,6 +1508,11 @@ func main() {
 	// 3b. Start EGL/GLES3 -> Browser WebGL2 offload socket listener (optional)
 	if *glSocketFlag != "" {
 		go app.gl.RunUnix(context.Background(), *glSocketFlag)
+	}
+
+	// 3c. Start Wayland UNIX socket proxy -> /ws/wayland (optional)
+	if *waylandSocketFlag != "" {
+		go app.wl.RunUnix(context.Background(), *waylandSocketFlag)
 	}
 
 	// 4. Start Virtual IPP PDF printer (optional)

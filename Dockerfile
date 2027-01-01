@@ -25,7 +25,7 @@ RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /app/x11-bridge .
 FROM golang:1.23-bookworm AS glshim-builder
 WORKDIR /app/server/glshim
 COPY server/glshim/ ./
-RUN make && mkdir -p /opt/x-svelte/gl && cp -a libEGL.so* libGLESv2.so* /opt/x-svelte/gl/
+RUN make clean all && mkdir -p /opt/x-svelte/gl && cp -a libEGL.so* libGLESv2.so* libwayland-egl.so* /opt/x-svelte/gl/
 
 # ==============================================================================
 # Builder 3: Svelte 5 In-Browser X11 UI & Web Components

@@ -9,6 +9,8 @@ client/dist
 
 # Go build caches and binaries
 server/go/x11-bridge
+server/glshim/*.so
+server/glshim/*.so.*
 x11-bridge
 
 # Logs & temp files

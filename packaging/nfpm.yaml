@@ -32,12 +32,22 @@ contents:
     file_info:
       mode: 0755
 
+  - src: dist/glshim-${LIBC}-${ARCH}/libwayland-egl.so.1
+    dst: /usr/lib/x-svelte/gl/libwayland-egl.so.1
+    expand: true
+    file_info:
+      mode: 0755
+
   - src: libEGL.so.1
     dst: /usr/lib/x-svelte/gl/libEGL.so
     type: symlink
 
   - src: libGLESv2.so.2
     dst: /usr/lib/x-svelte/gl/libGLESv2.so
+    type: symlink
+
+  - src: libwayland-egl.so.1
+    dst: /usr/lib/x-svelte/gl/libwayland-egl.so
     type: symlink
 
   - src: client/dist/

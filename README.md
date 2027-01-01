@@ -1,8 +1,8 @@
-# X-Svelte: In-Browser X11 Display Server via WebSocket
+# X-Svelte: In-Browser X11 & Wayland Display Server via WebSocket
 
-An in-browser **X11 Release 6/7 display server** written in **TypeScript** and **Svelte 5**, paired with a **Go** WebSocket multiplexing bridge daemon.
+An in-browser **X11 Release 6/7 display server and Wayland compositor** written in **TypeScript** and **Svelte 5**, paired with a thin **Go** WebSocket multiplexing bridge daemon and a C **EGL/GLES3/Wayland-EGL → WebGL2** offload shim.
 
-X-Svelte implements a working subset of the X11 server directly inside a web browser, without running `Xorg` or `Xvfb` on the server. It can run standard Linux X11 applications (`xterm`, `xeyes`, `xcalc`, `xgc`, `oneko`, Tcl/Tk `wish`), heavier Qt/CEF desktop apps such as **ONLYOFFICE Desktop Editors**, legacy OpenGL 1.x/2.1 apps (`glxgears` via Indirect GLX → WebGL2), and Windows Win32 apps through **Wine 11** (`notepad.exe`, `winemine.exe`, `wordpad.exe`, `winecfg.exe`, `winefile.exe`, `regedit.exe`). It also includes PulseAudio sound output, a virtual IPP PDF printer, bidirectional clipboard and file transfer, and embeddable Web Components (`<x-svelte-display>` / `<x-svelte-shell>`).
+X-Svelte runs standard Linux X11 apps (`xterm`, `xeyes`, `xcalc`, `xgc`, `oneko`, Tcl/Tk `wish`), native **Wayland** apps (`foot`, `weston-simple-shm`, `weston-simple-egl`, GTK/Qt/Wine-Wayland), heavier Qt/CEF desktop apps such as **ONLYOFFICE Desktop Editors**, OpenGL 1.x/2.1 (`glxgears` via Indirect GLX → WebGL2) and OpenGL ES 3.0 (`es2gears_x11`, `weston-simple-egl` via `glshim` → WebGL2), and Windows Win32 apps through **Wine 11** (`notepad.exe`, `winemine.exe`, `wordpad.exe`, `winecfg.exe`, `winefile.exe`, `regedit.exe`)—all directly inside a web browser without `Xorg`, `Xvfb`, `Weston`, or server-side video encoding.
 
 > **Note on performance & scope:** X-Svelte has not been formally benchmarked at scale. Because the X11 wire protocol is round-trip sensitive, responsiveness is best on local or low-latency networks and varies depending on the application toolkit.
 
@@ -15,7 +15,8 @@ X-Svelte implements a working subset of the X11 server directly inside a web bro
 ### Graphics, 2D Compositing & WebGL2 3D Rendering
 - **Native X11 Drawing (No Video Stream)**: Instead of capturing a server framebuffer like VNC or RDP, remote applications send X11 drawing commands (`PolyPoint`, `PolyLine`, `PolySegment`, `PolyRectangle`, `PolyArc`, `FillPoly`, `PolyFillArc`, `ImageText8/16`, `PutImage`, `CopyArea`), and the browser draws them on HTML5 **Canvas 2D** with `devicePixelRatio` awareness.
 - **X11 RENDER v0.10 Extension**: Implements RENDER operations used by Xft, Cairo, GTK, and Qt, including Porter-Duff `PictOp` compositing operators, solid fills, linear and radial gradients, 2D affine transforms, nearest/bilinear filters, trapezoid rasterization, clip rectangles, and client-side anti-aliased glyph sets (`CompositeGlyphs8/16/32`).
-- **Legacy 3D OpenGL over Indirect GLX → WebGL2**: Translates OpenGL 1.x / 2.1 indirect GLX streams (`GLX_Render`, `GLX_RenderLarge`, `CreateContext`, `MakeCurrent`, `SwapBuffers`) to a browser **WebGL2** fixed-function executor (`webgl_glx.ts`). Display lists are cached as VBOs with basic lighting, depth testing, and matrix stacks so apps like `glxgears` (`LIBGL_ALWAYS_INDIRECT=1`) render on the browser GPU, with ~60Hz `SwapBuffers` pacing on the bridge.
+- **Legacy 3D OpenGL & Modern EGL/GLES3 → WebGL2**: Translates OpenGL 1.x / 2.1 indirect GLX streams (`webgl_glx.ts`) and container EGL 1.5 / OpenGL ES 3.0 / `libwayland-egl` streams (`server/glshim` → `/ws/gl?compress=zstd` → `gl_remote.ts`) directly onto the user's browser **WebGL2** GPU with zero server pixel copies and 60 Hz swap pacing.
+- **In-Browser Wayland Compositor (`/ws/wayland`)**: Implements core Wayland (`wl_shm`, `wl_surface`, `wl_subcompositor`, `wl_seat`, `wl_output`, `wl_data_device_manager`), `xdg-shell` (`xdg_toplevel`, `xdg_popup`), server-side decorations (`zxdg_decoration_manager_v1`), and HiDPI fractional scaling (`wp_fractional_scale_manager_v1`) directly in the browser alongside X11 windows. The thin Go bridge unwraps `SCM_RIGHTS` FDs, `mmap`s `wl_shm_pool`s read-only, slices damaged rects with lightweight 8-byte/row vertical scroll-shift detection (`wlMsgScrollCopy`), and bridges XKB keymap & clipboard FDs.
 - **Non-Rectangular Shaped Windows (`SHAPE` v1.1)**: Supports window cutout shape masks for irregular windows such as `xeyes` and `oneko`.
 
 ### Transport Compression & Adaptive Encoding
@@ -94,6 +95,8 @@ X-Svelte implements a working subset of the X11 server directly inside a web bro
 | **BIG-REQUESTS** | `1.0` | Extended >256 KB X11 requests (large `PutImage`, `RenderLarge`, etc.) |
 | **Generic Event Extension** | `1.0` | `XGenericEvent` framing for XI2 and modern extensions |
 | **ICCCM & EWMH** | Standard WM | `WM_PROTOCOLS`, `WM_DELETE_WINDOW`, synthetic `ConfigureNotify`, `_NET_WM_NAME`, `_NET_WM_STATE_SKIP_TASKBAR`, `INCR` selections |
+| **Wayland Core + `xdg-shell`** | `wl_compositor` v5 / `xdg_wm_base` v5 | `wl_shm` (read-only `mmap` + damage slicing + row-hash scroll copy), `wl_subcompositor`, `wl_seat` (XKB v1 keymap FD), `wl_output`, `wl_data_device` clipboard, `xdg_toplevel`, `xdg_popup` |
+| **Wayland Extensions & EGL** | SSD v1 / Fractional Scale v1 / EGL 1.5 | `zxdg_decoration_manager_v1` (server-side titlebars), `wp_fractional_scale_manager_v1` (HiDPI), `libwayland-egl.so.1` + `libEGL.so.1` + `libGLESv2.so.2` → WebGL2 offload on `/ws/gl` |
 
 ---
 
@@ -324,6 +327,12 @@ oneko &
 # 3D OpenGL offloaded to browser WebGL2
 LIBGL_ALWAYS_INDIRECT=1 glxgears &
 
+# Native Wayland apps (SHM & EGL/GLES3 -> WebGL2)
+export XDG_RUNTIME_DIR="/tmp/xdg-runtime-$(id -u)"
+export WAYLAND_DISPLAY=wayland-0
+foot &
+LD_LIBRARY_PATH=/opt/x-svelte/gl weston-simple-egl &
+
 # Native Windows apps via Wine
 wine notepad &
 wine winemine &
@@ -344,12 +353,16 @@ winecfg &
 | `-audio-fifo` | `X_SVELTE_AUDIO_FIFO` | `/tmp/x-svelte-audio.pcm` | PulseAudio `module-pipe-sink` PCM FIFO path (set empty to disable audio forwarding). |
 | `-audio-rate` | — | `48000` | PCM audio sample rate in Hz streamed on `/ws/audio`. |
 | `-audio-channels` | — | `2` | PCM audio channel count (`1` mono, `2` stereo). |
+| `-gl-socket` | `X_SVELTE_GL_SOCKET` | `/tmp/x-svelte-gl.sock` | UNIX socket path for EGL/GLES3/Wayland-EGL browser WebGL2 offload (empty to disable). |
+| `-wayland-socket` | `X_SVELTE_WAYLAND_SOCKET` | `$XDG_RUNTIME_DIR/wayland-0` | UNIX socket path for Wayland compositor bridge (empty to disable). |
 
 ### 5. HTTP & WebSocket Endpoints
 
 | Endpoint | Method(s) | Description |
 | :--- | :--- | :--- |
 | `/ws` | `GET` (WS) | Binary X11 multiplexer WebSocket (`?compress=zstd` enables Zstandard framing; supports `x-svelte-sid.<hex>` subprotocol session restore). |
+| `/ws/wayland` | `GET` (WS) | Binary Wayland FD/SHM proxy WebSocket (`?compress=zstd`, `SCM_RIGHTS` SHM blits, scroll-copy, XKB keymap & clipboard FD bridging). |
+| `/ws/gl` | `GET` (WS) | Binary EGL/GLES3 & Wayland-EGL WebGL2 offload WebSocket (`?compress=zstd` for batches ≥1 KB, 60 Hz swap pacing). |
 | `/ws/audio` | `GET` (WS) | Dedicated real-time binary PCM audio stream (`[0x01][rate u16 BE][ch u8][s16le...]`, 20 ms silence-gated frames). |
 | `/api/session` | `GET` | Issues/validates `x_svelte_sid` cookie and reports active session, checkpoint, and WAL status. |
 | `/api/status` | `GET` | Returns display number, connected browser count, X11 client count, checkpoint seq, and WAL size. |
@@ -511,8 +524,13 @@ x-svelte/
 │       │   ├── XDisplay.ce.svelte  # <x-svelte-display> native Web Component
 │       │   ├── XShell.ce.svelte    # <x-svelte-shell> customizable Web Component
 │       │   └── index.ts            # Elements library entry -> dist/x-svelte-elements.js
+│       ├── wayland/
+│       │   ├── compositor.ts       # Browser Wayland compositor (wl_shm, xdg-shell, SSD, HiDPI, clipboard)
+│       │   ├── keymap.ts           # Dynamic XKB v1 keymap generator synced to active keyboard layout
+│       │   └── protocol.ts         # Wayland binary wire reader/writer & /ws/wayland framing constants
 │       └── x11/
 │           ├── server.svelte.ts    # Core X11 state machine, WS transport, WAL/checkpointing & WM
+│           ├── gl_remote.ts        # Remote EGL/GLES3 & Wayland-EGL -> Browser WebGL2 executor (/ws/gl)
 │           ├── geometry.ts         # Window-tree coordinates, hit-testing, occlusion & clipping
 │           ├── snapshot.ts         # Checkpoint snapshot export/import serialization
 │           ├── clipboard.ts        # Bidirectional clipboard & INCR selection manager
@@ -542,8 +560,18 @@ x-svelte/
 │               ├── colormap.ts     # Colormap allocation & RGB lookups
 │               └── system.ts       # Screen saver, bell, access control & misc requests
 ├── server/
+│   ├── glshim/                     # C EGL 1.5 / OpenGL ES 3.0 / Wayland-EGL -> WebGL2 Shim
+│   │   ├── egl_shim.c              # libEGL.so.1 (X11 & Wayland platform display/surfaces)
+│   │   ├── gles_shim.c             # libGLESv2.so.2 (OpenGL ES 3.0 command serializer)
+│   │   ├── wayland_egl_shim.c      # libwayland-egl.so.1 (wl_egl_window -> WebGL2 surface binding)
+│   │   ├── protocol.h              # Shared binary GL wire opcodes & structs
+│   │   └── Makefile                # Builds libEGL.so.1, libGLESv2.so.2, libwayland-egl.so.1
 │   └── go/                         # Go Multiplexing Bridge Daemon
 │       ├── main.go                 # BridgeApp, X11 TCP/UNIX <-> WS hub, WAL/checkpoint, zstd & APIs
+│       ├── wayland.go              # Thin Wayland SCM_RIGHTS FD/SHM proxy, row-hash scroll detector & /ws/wayland
+│       ├── wayland_test.go         # Wayland SHM, scroll-copy, keymap FD & clipboard pipe tests
+│       ├── glhub.go                # EGL/GLES3 UNIX socket <-> /ws/gl multiplexer with zstd & 60 Hz swap pacing
+│       ├── glhub_test.go           # GLHub round-trip, zstd & session-ownership unit tests
 │       ├── audio.go                # PulseAudio pipe-sink FIFO reader & silence-gated /ws/audio streamer
 │       ├── audio_test.go           # PulseAudio /ws/audio framing & session-ownership unit tests
 │       ├── putimage.go             # Adaptive JPEG PutImage encoder & GLX SwapBuffers detector

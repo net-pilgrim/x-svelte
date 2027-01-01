@@ -43,6 +43,15 @@ import {
   GL_MSG_SWAP_ACK,
   XSGL_OP,
 } from '../client/src/x11/gl_remote.ts';
+import {
+  WaylandCompositor,
+  deriveWaylandWsUrl,
+  WL_MSG,
+  WL_WIN_ID_BASE,
+  type IWaylandWindowHost,
+} from '../client/src/wayland/compositor.ts';
+import { WlWriter, WlReader, WL_CODEC } from '../client/src/wayland/protocol.ts';
+import { buildXkbKeymap } from '../client/src/wayland/keymap.ts';
 import { AtomTable } from '../client/src/x11/atoms.ts';
 import { BinaryReader, BinaryWriter } from '../client/src/x11/buffer.ts';
 import { domEventToKeycode, resolveDomKeyEvent, resolveUnicodeChar, setKeyboardLayout, getKeyboardLayout, KEYCODE_MAP, KEYSYMS, MODIFIER_KEYCODES } from '../client/src/x11/keysyms.ts';
@@ -3315,6 +3324,157 @@ console.log('--- Running Protocol & Engine Unit Tests ---');
     'GL_MSG_CLOSE must free GPU resources');
 
   console.log('✔ Remote EGL/GLES3 -> WebGL2 (/ws/gl) protocol & executor verified');
+}
+
+// Wayland Compositor, Keymap, HiDPI, Decorations & GL-Wayland Surface Resolution Tests
+{
+  assert.strictEqual(deriveWaylandWsUrl('ws://localhost:6080/ws?compress=zstd'), 'ws://localhost:6080/ws/wayland?compress=zstd');
+  assert.strictEqual(deriveWaylandWsUrl('wss://app.example.com/x11/ws'), 'wss://app.example.com/x11/ws/wayland?compress=zstd');
+
+  const km = buildXkbKeymap('us');
+  assert.ok(km.includes('xkb_keymap {') && km.includes('xkb_keycodes "evdev"') && km.includes('Shift_L'),
+    'XKB keymap must include evdev keycodes and modifiers');
+
+  const outbound: Uint8Array[] = [];
+  const copied: string[] = [];
+  const host: IWaylandWindowHost = {
+    rootWindowId: 1,
+    windows: new Map(),
+    activeWindowId: null,
+    nextZIndex: 10,
+    screenWidth: 1280,
+    screenHeight: 800,
+    dpr: 1.5,
+    keyboardLayout: 'us',
+    notifyGeomChange() {},
+    focusWindow(id) { this.activeWindowId = id; },
+    onAppCopiedText(t) { copied.push(t); },
+    addLog() {},
+  };
+
+  const wl = new WaylandCompositor(host, (f) => outbound.push(f));
+  const wrapData = (cid: number, wire: Uint8Array) => {
+    const out = new Uint8Array(5 + wire.byteLength);
+    out[0] = WL_MSG.DATA;
+    new DataView(out.buffer).setUint32(1, cid, false);
+    out.set(wire, 5);
+    return out;
+  };
+
+  // Connect client #1 (pid=4242)
+  const connPkt = new Uint8Array(9);
+  connPkt[0] = WL_MSG.CONNECT;
+  new DataView(connPkt.buffer).setUint32(1, 1, false);
+  new DataView(connPkt.buffer).setUint32(5, 4242, false);
+  wl.handleBridgeFrame(connPkt);
+
+  // Client requests registry, binds compositor/seat/xdg_wm_base/decoration/fractional_scale, creates toplevel, commits
+  const reqs = new WlWriter()
+    .message(1, 1, (b) => b.u32(2)) // wl_display.get_registry(2)
+    .message(2, 0, (b) => b.u32(1).str('wl_compositor').u32(5).u32(3))
+    .message(2, 0, (b) => b.u32(5).str('wl_seat').u32(7).u32(4))
+    .message(2, 0, (b) => b.u32(7).str('xdg_wm_base').u32(5).u32(5))
+    .message(2, 0, (b) => b.u32(8).str('zxdg_decoration_manager_v1').u32(1).u32(6))
+    .message(2, 0, (b) => b.u32(9).str('wp_fractional_scale_manager_v1').u32(1).u32(7))
+    .message(4, 1, (b) => b.u32(8)) // wl_seat.get_keyboard(8)
+    .message(3, 0, (b) => b.u32(10)) // wl_compositor.create_surface(10)
+    .message(7, 1, (b) => b.u32(11).u32(10)) // get_fractional_scale(11, surf=10)
+    .message(5, 2, (b) => b.u32(12).u32(10)) // xdg_wm_base.get_xdg_surface(12, surf=10)
+    .message(12, 1, (b) => b.u32(13)) // xdg_surface.get_toplevel(13)
+    .message(6, 1, (b) => b.u32(14).u32(13)) // get_toplevel_decoration(14, top=13)
+    .message(13, 2, (b) => b.str('Wayland Editor')) // xdg_toplevel.set_title
+    .message(10, 6) // wl_surface.commit (initial configure)
+    .message(12, 4, (b) => b.u32(1)) // xdg_surface.ack_configure
+    .message(10, 6) // wl_surface.commit (maps toplevel)
+    .toUint8Array();
+
+  wl.handleBridgeFrame(wrapData(1, reqs));
+
+  assert.strictEqual(host.windows.size, 1, 'Committed xdg_toplevel must map into host.windows');
+  const mappedWin = Array.from(host.windows.values())[0];
+  assert.ok(mappedWin.id >= WL_WIN_ID_BASE, 'Wayland window ID must be in WL_WIN_ID_BASE range');
+  assert.strictEqual(mappedWin.title, 'Wayland Editor');
+  assert.ok(outbound.some((f) => f[0] === WL_MSG.SEND_KEYMAP), 'get_keyboard must trigger WL_MSG.SEND_KEYMAP');
+
+  // Verify RemoteGLClient / Wayland surface lookup by (pid, wlSurfaceId)
+  const resolved = wl.resolveSurfaceWindow(4242, 10);
+  assert.strictEqual(resolved?.id, mappedWin.id, 'resolveSurfaceWindow must match (pid, wlSurfaceId)');
+
+  // Verify server-side decoration configure(mode=2) and fractional_scale preferred_scale(180) were emitted
+  const dataPayloads = outbound.filter((f) => f[0] === WL_MSG.DATA).map((f) => f.subarray(5));
+  let sawSsd = false;
+  let sawFrac180 = false;
+  for (const p of dataPayloads) {
+    const dv = new DataView(p.buffer, p.byteOffset, p.byteLength);
+    let o = 0;
+    while (o + 8 <= p.byteLength) {
+      const oid = dv.getUint32(o, true);
+      const w = dv.getUint32(o + 4, true);
+      const op = w & 0xffff;
+      const sz = w >>> 16;
+      const rr = new WlReader(p, o + 8, sz - 8);
+      if (oid === 14 && op === 0 && rr.u32() === 2) sawSsd = true;
+      if (oid === 11 && op === 0 && rr.u32() === 180) sawFrac180 = true;
+      o += sz;
+    }
+  }
+  assert.ok(sawSsd, 'zxdg_toplevel_decoration_v1 must negotiate server-side decoration (mode=2)');
+  assert.ok(sawFrac180, 'wp_fractional_scale_v1 must emit preferred_scale=180 for dpr=1.5');
+
+  // Verify SHM blit updates logical dimensions with buffer_scale=2
+  const blit = new Uint8Array(23 + 4 * 4 * 4);
+  const bdv = new DataView(blit.buffer);
+  blit[0] = WL_MSG.SHM_BLIT;
+  bdv.setUint32(1, 1, false);
+  bdv.setUint32(5, 10, false);
+  bdv.setUint16(9, 400, false);
+  bdv.setUint16(11, 200, false);
+  bdv.setUint16(13, 0, false);
+  bdv.setUint16(15, 0, false);
+  bdv.setUint16(17, 4, false);
+  bdv.setUint16(19, 4, false);
+  blit[21] = 2; // scale=2 -> logical 200x100
+  blit[22] = WL_CODEC.RGBA;
+  wl.handleBridgeFrame(blit);
+  assert.strictEqual(mappedWin.width, 200, 'Logical width must divide buffer width by scale');
+  assert.strictEqual(mappedWin.height, 100, 'Logical height must divide buffer height by scale');
+
+  // Verify RemoteGLManager resolves XSGL_OP.CREATE_WL_SURFACE via getWaylandWindow callback
+  let wlLookupCalled = false;
+  const glMgr = new RemoteGLManager(
+    () => undefined,
+    () => {},
+    null,
+    (pid, sid) => {
+      if (pid === 4242 && sid === 10) wlLookupCalled = true;
+      return wl.resolveSurfaceWindow(pid, sid);
+    },
+  );
+  const createWlArg = new Uint8Array(20);
+  const cdv = new DataView(createWlArg.buffer);
+  cdv.setUint32(0, 1, true);    // egl surface id
+  cdv.setUint32(4, 4242, true); // pid
+  cdv.setUint32(8, 10, true);   // wl_surface id
+  cdv.setUint32(12, 200, true);
+  cdv.setUint32(16, 100, true);
+  const glCmd = new Uint8Array(5 + 6 + 20);
+  glCmd[0] = GL_MSG_CMD;
+  const gdv = new DataView(glCmd.buffer);
+  gdv.setUint32(1, 9, true);
+  gdv.setUint16(5, XSGL_OP.CREATE_WL_SURFACE, true);
+  gdv.setUint32(7, 20, true);
+  glCmd.set(createWlArg, 11);
+  glMgr.handleFrame(glCmd);
+  assert.ok(wlLookupCalled, 'XSGL_OP.CREATE_WL_SURFACE must resolve Wayland surface by (pid, wlSurfaceId)');
+
+  // Disconnect cleans up mapped Wayland window
+  const discPkt = new Uint8Array(5);
+  discPkt[0] = WL_MSG.DISCONNECT;
+  new DataView(discPkt.buffer).setUint32(1, 1, false);
+  wl.handleBridgeFrame(discPkt);
+  assert.strictEqual(host.windows.size, 0, 'Wayland client disconnect must remove mapped windows');
+
+  console.log('✔ Wayland compositor, XKB keymap, HiDPI, SSD & GL-Wayland surface offload verified');
 }
 
 console.log('ALL UNIT TESTS PASSED! 🚀');

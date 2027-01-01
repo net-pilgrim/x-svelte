@@ -3,6 +3,7 @@
   import { X11Server, type StoredHostSession } from '../x11/server.svelte';
   import { X11AudioClient, deriveAudioWsUrl } from '../x11/audio';
   import { RemoteGLClient, deriveGlWsUrl } from '../x11/gl_remote';
+  import { WaylandClient, deriveWaylandWsUrl } from '../wayland/compositor';
   import type { X11Window } from '../x11/types';
   import { resolveApiUrl, formatBytes } from '../lib/ui';
 import Window from './Window.svelte';
@@ -72,7 +73,12 @@ import Window from './Window.svelte';
   const ownsServer = !initialServer;
   const server = initialServer ?? new X11Server();
   const audioClient = new X11AudioClient();
-  const glClient = new RemoteGLClient((winId) => server.windows.get(winId));
+  const waylandClient = new WaylandClient(server);
+  const glClient = new RemoteGLClient(
+    (winId) => server.windows.get(winId),
+    (pid, wlSurfaceId) => waylandClient.compositor.resolveSurfaceWindow(pid, wlSurfaceId),
+    (rx, tx) => server.recordTraffic(rx, tx),
+  );
   let audioMuted = $state(false);
   let audioUnlocked = $state(false);
   let audioConnected = $state(false);
@@ -187,6 +193,7 @@ import Window from './Window.svelte';
     connectGeneration++;
     audioClient.disconnect();
     glClient.disconnect();
+    waylandClient.disconnect();
     server.disconnect();
   }
 
@@ -267,6 +274,7 @@ import Window from './Window.svelte';
     }
     audioClient.disconnect();
     glClient.disconnect();
+    waylandClient.disconnect();
     server.disconnect();
     server.resetState();
     syncMetrics();
@@ -285,8 +293,10 @@ import Window from './Window.svelte';
 
   $effect(() => {
     if (server.connected) {
+      waylandClient.connect(deriveWaylandWsUrl(server.getResolvedWsUrl()), server.getSessionId());
       glClient.connect(deriveGlWsUrl(server.getResolvedWsUrl()), server.getSessionId());
     } else {
+      waylandClient.disconnect();
       glClient.disconnect();
     }
   });
@@ -333,6 +343,7 @@ import Window from './Window.svelte';
 
   onMount(() => {
     server.initKeyboardLayout();
+    server.waylandDelegate = waylandClient.compositor;
     server.apiBase = apiBase;
     server.wsUrl = wsUrl;
     server.autoPrint = autoPrint;
@@ -385,8 +396,12 @@ import Window from './Window.svelte';
       ro?.disconnect();
       window.removeEventListener('paste', handlePaste);
       server.onBell = undefined;
+      if (server.waylandDelegate === waylandClient.compositor) {
+        server.waylandDelegate = null;
+      }
       audioClient.destroy();
       glClient.disconnect();
+      waylandClient.disconnect();
       if (ownsServer) {
         server.destroy();
       }

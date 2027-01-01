@@ -73,7 +73,23 @@ export {
   type StorageLike,
 };
 
+export interface IWaylandDelegate {
+  isWaylandWindow(winId: number | null | undefined): boolean;
+  focusWindow(winId: number | null): void;
+  resizeWindow(winId: number, width: number, height: number): void;
+  sendDeleteWindow(winId: number): void;
+  handlePointerMotion(winId: number, e: MouseEvent): void;
+  handleButtonEvent(winId: number, e: MouseEvent, isPress: boolean): void;
+  handleWheelEvent(winId: number, e: WheelEvent): void;
+  handleKeyEvent(winId: number, e: KeyboardEvent, isPress: boolean): void;
+  releaseAllKeys(): void;
+  updateScreenDimensions(): void;
+  sendKeymapUpdate(layoutId?: string): void;
+  setHostClipboardText(text: string): void;
+}
+
 export class X11Server implements IX11ServerContext {
+  public waylandDelegate: IWaylandDelegate | null = null;
   private opcodeRegistry: OpcodeRegistry = createDefaultOpcodeRegistry();
   private sessionStore: HostSessionStore;
   private clipboard = new X11ClipboardManager();
@@ -137,6 +153,7 @@ export class X11Server implements IX11ServerContext {
       }
     }
     this.broadcastRRScreenChangeNotify();
+    this.waylandDelegate?.updateScreenDimensions();
   }
 
   public broadcastRRScreenChangeNotify() {
@@ -227,6 +244,17 @@ export class X11Server implements IX11ServerContext {
   private _onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') this.flushSession();
   };
+
+  public recordTraffic(rxBytes: number, txBytes: number) {
+    if (rxBytes > 0) {
+      this._rxWindow += rxBytes;
+      this._rxTotal += rxBytes;
+    }
+    if (txBytes > 0) {
+      this._txWindow += txBytes;
+      this._txTotal += txBytes;
+    }
+  }
 
   public notifyGeomChange() {
     this.geomSeq++;
@@ -1433,14 +1461,26 @@ export class X11Server implements IX11ServerContext {
   // --- Browser DOM Event Handlers -> 32-byte X11 Wire Events ---
 
   public handlePointerMotion(windowId: XID, e: MouseEvent) {
+    if (this.waylandDelegate?.isWaylandWindow(windowId)) {
+      this.waylandDelegate.handlePointerMotion(windowId, e);
+      return;
+    }
     this.input.handlePointerMotion(this, windowId, e);
   }
 
   public handleButtonEvent(windowId: XID, e: MouseEvent, isPress: boolean) {
+    if (this.waylandDelegate?.isWaylandWindow(windowId)) {
+      this.waylandDelegate.handleButtonEvent(windowId, e, isPress);
+      return;
+    }
     this.input.handleButtonEvent(this, windowId, e, isPress);
   }
 
   public handleWheelEvent(windowId: XID, e: WheelEvent) {
+    if (this.waylandDelegate?.isWaylandWindow(windowId)) {
+      this.waylandDelegate.handleWheelEvent(windowId, e);
+      return;
+    }
     this.input.handleWheelEvent(this, windowId, e);
   }
 
@@ -1465,6 +1505,7 @@ export class X11Server implements IX11ServerContext {
     }
     if (changed) {
       this.input.broadcastMappingNotify(this, 8, 248);
+      this.waylandDelegate?.sendKeymapUpdate(this.keyboardLayout);
       this.addLog(`Keyboard layout switched to ${this.keyboardLayout}`, 'info');
     }
   }
@@ -1478,10 +1519,15 @@ export class X11Server implements IX11ServerContext {
   }
 
   public releaseAllKeys() {
+    this.waylandDelegate?.releaseAllKeys();
     this.input.releaseAllKeys(this);
   }
 
   public handleKeyEvent(windowId: XID, e: KeyboardEvent, isPress: boolean) {
+    if (this.waylandDelegate?.isWaylandWindow(windowId)) {
+      this.waylandDelegate.handleKeyEvent(windowId, e, isPress);
+      return;
+    }
     this.input.handleKeyEvent(this, windowId, e, isPress);
   }
 
@@ -1528,6 +1574,10 @@ export class X11Server implements IX11ServerContext {
     const targetId = newWin.id;
 
     const oldWinId = this.activeWindowId;
+    if (newWin.minimized) {
+      newWin.minimized = false;
+      this.notifyGeomChange();
+    }
     if (oldWinId === targetId && this.inputFocusWindowId !== null) {
       if (transients.length > 0) {
         this.raiseWindowStack(windowId);
@@ -1536,6 +1586,7 @@ export class X11Server implements IX11ServerContext {
         newWin.zIndex = ++this.nextZIndex;
         this.windows = new Map(this.windows);
       }
+      this.notifyGeomChange();
       return;
     }
 
@@ -1545,6 +1596,15 @@ export class X11Server implements IX11ServerContext {
     this.inputFocusWindowId = targetId;
     this.raiseWindowStack(windowId);
     this.windows = new Map(this.windows);
+
+    if (this.waylandDelegate?.isWaylandWindow(targetId)) {
+      if (oldWin && oldWin.id !== targetId && !this.waylandDelegate.isWaylandWindow(oldWin.id)) {
+        this.sendFocusEvent(oldWin, false);
+      }
+      this.waylandDelegate.focusWindow(targetId);
+      return;
+    }
+    this.waylandDelegate?.focusWindow(null);
 
     // Update _NET_ACTIVE_WINDOW on root
     const netActiveWindowAtom = this.atoms.getId('_NET_ACTIVE_WINDOW');
@@ -1613,6 +1673,10 @@ export class X11Server implements IX11ServerContext {
   }
 
   public sendDeleteWindow(windowId: XID) {
+    if (this.waylandDelegate?.isWaylandWindow(windowId)) {
+      this.waylandDelegate.sendDeleteWindow(windowId);
+      return;
+    }
     const win = this.windows.get(windowId);
     if (!win) return;
 
@@ -1637,10 +1701,21 @@ export class X11Server implements IX11ServerContext {
       ]);
       this.sendToClient(client.id, packet);
     } else {
-      // Direct unmap or destroy
-      this.addLog(`Unmapping window 0x${windowId.toString(16)} (no WM_DELETE_WINDOW)`, 'info');
+      // Direct unmap, and disconnect single-window clients that don't support WM_DELETE_WINDOW
+      this.addLog(`Closing window 0x${windowId.toString(16)} (no WM_DELETE_WINDOW)`, 'info');
       win.mapped = false;
+      const cid = win.clientId;
+      const hasOtherMapped = Array.from(this.windows.values()).some(
+        (w) => w.id !== windowId && w.clientId === cid && w.isTopLevel && w.mapped
+      );
+      if (cid > 0 && !hasOtherMapped && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        const pkt = new Uint8Array(5);
+        pkt[0] = 3; // MsgDisconnect
+        new DataView(pkt.buffer).setUint32(1, cid, false);
+        this.ws.send(pkt);
+      }
       this.windows = new Map(this.windows);
+      this.notifyGeomChange();
     }
   }
 
@@ -1652,6 +1727,7 @@ export class X11Server implements IX11ServerContext {
     win.y = newY;
     this.windows = new Map(this.windows);
     this.notifyGeomChange();
+    if (this.waylandDelegate?.isWaylandWindow(windowId)) return;
 
     const rootY = win.y;
     const client = this.clients.get(win.clientId);
@@ -1726,6 +1802,19 @@ export class X11Server implements IX11ServerContext {
   }
 
   public resizeWindow(windowId: XID, newWidth: number, newHeight: number, newX?: number, newY?: number) {
+    if (this.waylandDelegate?.isWaylandWindow(windowId)) {
+      const win = this.windows.get(windowId);
+      if (win) {
+        if (newX !== undefined) win.x = newX;
+        if (newY !== undefined) win.y = newY;
+        win.width = Math.max(newWidth, 60);
+        win.height = Math.max(newHeight, 40);
+        this.windows = new Map(this.windows);
+        this.notifyGeomChange();
+      }
+      this.waylandDelegate.resizeWindow(windowId, newWidth, newHeight);
+      return;
+    }
     const win = this.windows.get(windowId);
     if (!win) return;
 
@@ -1819,6 +1908,7 @@ export class X11Server implements IX11ServerContext {
 
   public setHostClipboardText(text: string) {
     this.clipboard.setHostClipboardText(this, text);
+    this.waylandDelegate?.setHostClipboardText(text);
   }
 
   public setHostClipboardImage(pngBytes: Uint8Array) {
